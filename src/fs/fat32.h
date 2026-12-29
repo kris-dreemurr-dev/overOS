@@ -76,6 +76,7 @@ int      fat32_read_at(const char* name, uint32_t offset, void* out_buffer, uint
 uint32_t fat32_file_size(const char* name);
 int      fat32_dir_exists(const char* path);
 int      fat32_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_write);
+void     fat32_set_write_progress_cb(void (*cb)(uint32_t done_bytes));
 int      fat32_remove_file(const char* name);
 int      fat32_make_folder(const char* name);
 int      fat32_file_exists(const char* name);

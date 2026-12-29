@@ -9,7 +9,11 @@
 // =============================================================================
 
 #include "btrfs.h"
+#include "fs.h"
 #include "../drivers/blk.h"
+
+static void (*s_btrfs_wr_cb)(uint32_t done_bytes) = 0;
+void btrfs_set_write_progress_cb(void (*cb)(uint32_t done_bytes)) { s_btrfs_wr_cb = cb; }
 
 #define BTRFS_SB_OFFSET       65536ULL
 #define BTRFS_FS_TREE_ID      5ULL
@@ -660,16 +664,23 @@ int btrfs_write_file(int vol, const char* abs_path, const void* data, uint32_t l
         uint64_t log_addr = v->next_data_off;
         v->next_data_off += aligned;
         uint64_t phys = bt_map_logical(v, log_addr);
-        // Пишем чанками по 4096 байт
+        // Пишем крупными чанками по 64 КБ (в 16 раз быстрее на USB!)
+        static uint8_t s_bt_run[65536] __attribute__((aligned(64)));
         const uint8_t* src = (const uint8_t*)data;
-        uint32_t done = 0;
+        uint32_t done = 0, last_cb = 0;
         while (done < len) {
+            fs_lock_touch();
             uint32_t c = len - done;
-            if (c > 4096) c = 4096;
-            bt_zero(s_sb_buf, 4096);
-            bt_copy(s_sb_buf, src + done, c);
-            if (!bt_write_phys(v, phys + done, 4096, s_sb_buf)) return 0;
+            if (c > sizeof(s_bt_run)) c = sizeof(s_bt_run);
+            uint32_t wr_len = (c + 4095U) & ~4095U;
+            bt_copy(s_bt_run, src + done, c);
+            if (c < wr_len) bt_zero(s_bt_run + c, wr_len - c);
+            if (!bt_write_phys(v, phys + done, wr_len, s_bt_run)) return 0;
             done += c;
+            if (s_btrfs_wr_cb && (done - last_cb >= 524288U || done == len)) {
+                last_cb = done;
+                s_btrfs_wr_cb(done);
+            }
         }
         btrfs_file_extent_t fe;
         bt_zero(&fe, sizeof(fe));

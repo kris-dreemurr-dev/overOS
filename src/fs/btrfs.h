@@ -33,5 +33,6 @@ void     btrfs_get_stats(int vol, uint32_t* out_used_mb, uint32_t* out_total_mb)
 
 // Форматирование раздела в Btrfs (суперблок с CRC32C, Chunk/Root/FS B-деревья)
 int      btrfs_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char* label);
+void     btrfs_set_write_progress_cb(void (*cb)(uint32_t done_bytes));
 
 #endif

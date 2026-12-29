@@ -23,7 +23,7 @@ extern void sleep_ms(uint32_t ms);
 // накопители -- обмен всё равно идёт по одному за раз (usb_lock).
 static uint8_t* s_io_buf = 0;
 static uint64_t s_io_phys = 0;
-#define IO_PAGES 8
+#define IO_PAGES 16
 
 // ------------------------------------------------ bulk-точки и SCSI (BOT)
 // Нулевая точка умеет только управляющие запросы. Чтобы читать сектора, надо

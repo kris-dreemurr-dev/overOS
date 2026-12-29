@@ -1,5 +1,9 @@
 #include "fat32.h"
+#include "fs.h"
 #include "../drivers/blk.h"
+
+static void (*s_fat32_wr_cb)(uint32_t done_bytes) = 0;
+void fat32_set_write_progress_cb(void (*cb)(uint32_t done_bytes)) { s_fat32_wr_cb = cb; }
 
 extern void kputs(const char* str, uint32_t color);
 extern void kdebug(const char* str, uint32_t color);
@@ -1473,6 +1477,7 @@ int fat32_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_
         // Пишем данные, объединяя подряд идущие кластеры в один burst до 128 секторов (64 КБ)
         uint32_t i = 0;
         while (i < batch_n) {
+            fs_lock_touch();
             uint32_t run_start = clu_batch[i];
             uint32_t run_len   = 1;
             if (spc <= 128) {
@@ -1504,6 +1509,7 @@ int fat32_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_
             }
             i += run_len;
         }
+        if (s_fat32_wr_cb) s_fat32_wr_cb(bytes_written);
         clusters_done += batch_n;
     }
 

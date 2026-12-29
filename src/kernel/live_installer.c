@@ -17,6 +17,7 @@
 #include "sched.h"
 #include "../fs/fs.h"
 #include "../fs/mount.h"
+#include "../fs/fat32.h"
 #include "../fs/ext2.h"
 #include "../fs/btrfs.h"
 #include "../drivers/blk.h"
@@ -260,19 +261,25 @@ static uint32_t    s_cp_flen = 0;
 static void li_copy_file_progress(uint32_t done_bytes) {
     uint64_t cur = s_cp_base + done_bytes;
     uint32_t pct = (uint32_t)((cur * 100ULL) / s_cp_total);
-    char st[72];
+    char st[80];
     st[0] = '\0';
     xp_cat(st, sizeof(st), "Копирование: ");
     xp_cat(st, sizeof(st), s_cp_name);
-    if (s_cp_flen >= 2 * 1024 * 1024) {
+    if (s_cp_flen >= 1024 * 1024) {
         char nb[16];
         xp_cat(st, sizeof(st), " (");
         xp_u32_str(done_bytes / (1024 * 1024), nb);
         xp_cat(st, sizeof(st), nb);
         xp_cat(st, sizeof(st), "/");
-        xp_u32_str(s_cp_flen / (1024 * 1024), nb);
+        xp_u32_str((s_cp_flen + 1048575U) / (1024 * 1024), nb);
         xp_cat(st, sizeof(st), nb);
         xp_cat(st, sizeof(st), " МБ)");
+    } else if (s_cp_flen > 0) {
+        char nb[16];
+        xp_cat(st, sizeof(st), " (");
+        xp_u32_str((s_cp_flen + 1023U) / 1024U, nb);
+        xp_cat(st, sizeof(st), nb);
+        xp_cat(st, sizeof(st), " КБ)");
     }
     xp_draw_progress(0, 0, 0, pct, st, 0);
 }
@@ -597,7 +604,9 @@ int live_installer_check_and_run(void) {
             xp_draw_progress("Пожалуйста, подождите, пока программа установки копирует файлы",
                              "в папки установки overOS. Это может занять несколько минут.",
                              "Копирование файлов системы...", 0, "Копирование...", 1);
+            fat32_set_write_progress_cb(li_copy_file_progress);
             ext2_set_write_progress_cb(li_copy_file_progress);
+            btrfs_set_write_progress_cb(li_copy_file_progress);
             for (uint32_t i = 0; i < total && pos + sizeof(ovr_rec_t) <= bundle_sz; i++) {
                 const ovr_rec_t* rec = (const ovr_rec_t*)(ram_buf + pos);
                 pos += sizeof(ovr_rec_t);
@@ -632,7 +641,9 @@ int live_installer_check_and_run(void) {
                     li_copy_file_progress(0);
                 }
             }
+            fat32_set_write_progress_cb(0);
             ext2_set_write_progress_cb(0);
+            btrfs_set_write_progress_cb(0);
         }
     }
 

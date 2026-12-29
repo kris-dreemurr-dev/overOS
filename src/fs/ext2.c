@@ -797,7 +797,7 @@ int ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t le
     e2_truncate_inode(v, &ino);
     const uint8_t* src = (const uint8_t*)data;
     uint32_t done = 0, fblk = 0;
-    static uint8_t s_run_buf[32768] __attribute__((aligned(64)));
+    static uint8_t s_run_buf[65536] __attribute__((aligned(64)));
     uint32_t max_run = (v->block_size > 0) ? (sizeof(s_run_buf) / v->block_size) : 1;
     if (max_run < 1) max_run = 1;
     uint32_t last_cb = 0;
