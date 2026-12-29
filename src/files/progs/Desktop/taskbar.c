@@ -271,15 +271,19 @@ int launch_file_safe(const char* filepath) {
     int rd = sys_read(fd, hdr_buf, 64);
     sys_close(fd);
 
-    if (rd < 64 || hdr_buf[0] != 'D' || hdr_buf[1] != 'P' || hdr_buf[2] != 'R' || hdr_buf[3] != 'G') {
+    int is_elf = (rd >= 4 && hdr_buf[0] == 0x7F && hdr_buf[1] == 'E' && hdr_buf[2] == 'L' && hdr_buf[3] == 'F');
+    int is_prg = (rd >= 64 && hdr_buf[0] == 'D' && hdr_buf[1] == 'P' && hdr_buf[2] == 'R' && hdr_buf[3] == 'G');
+    if (!is_elf && !is_prg) {
         show_error_dialog("file cant be executed");
         return -2;
     }
 
-    uint64_t flags = *(uint64_t*)&hdr_buf[48];
-    if (!(flags & 0x01)) { // Флаг PRG_FLAG_DESKTOP отсутствует
-        show_error_dialog("file cant be executed");
-        return -2;
+    if (is_prg) {
+        uint64_t flags = *(uint64_t*)&hdr_buf[48];
+        if (!(flags & 0x01)) { // Флаг PRG_FLAG_DESKTOP отсутствует
+            show_error_dialog("file cant be executed");
+            return -2;
+        }
     }
 
     // 4. Запуск от имени пользователя сеанса — spawn, без fork: раньше desktop копировал

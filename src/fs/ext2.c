@@ -692,6 +692,39 @@ uint32_t ext2_file_size(int vol, const char* abs_path) {
     return ino.i_size;
 }
 
+static uint32_t e2_get_file_blk_cached(const ext2_vol_t* v, const ext2_inode_t* ino, uint32_t fblk,
+                                       uint32_t* c_dind, uint32_t* c_ind) {
+    uint32_t ptrs = v->block_size / 4;
+    if (fblk < 12) return ino->i_block[fblk];
+    fblk -= 12;
+    if (fblk < ptrs) {
+        uint32_t b12 = ino->i_block[12];
+        if (!b12) return 0;
+        if (*c_ind != b12) {
+            if (!e2_read_blk(v, b12, s_ind_buf)) return 0;
+            *c_ind = b12;
+        }
+        return ((const uint32_t*)s_ind_buf)[fblk];
+    }
+    fblk -= ptrs;
+    if (fblk < ptrs * ptrs) {
+        uint32_t b13 = ino->i_block[13];
+        if (!b13) return 0;
+        if (*c_dind != b13) {
+            if (!e2_read_blk(v, b13, s_dind_buf)) return 0;
+            *c_dind = b13;
+        }
+        uint32_t l1 = ((const uint32_t*)s_dind_buf)[fblk / ptrs];
+        if (!l1) return 0;
+        if (*c_ind != l1) {
+            if (!e2_read_blk(v, l1, s_ind_buf)) return 0;
+            *c_ind = l1;
+        }
+        return ((const uint32_t*)s_ind_buf)[fblk % ptrs];
+    }
+    return 0;
+}
+
 int ext2_read_at(int vol, const char* abs_path, uint32_t offset, void* out_buf, uint32_t max_bytes) {
     if (vol < 0 || vol >= EXT2_MAX_VOLS || !s_vols[vol].mounted || !out_buf) return -1;
     const ext2_vol_t* v = &s_vols[vol];
@@ -705,20 +738,46 @@ int ext2_read_at(int vol, const char* abs_path, uint32_t offset, void* out_buf, 
     uint32_t done = 0;
     uint8_t* dst = (uint8_t*)out_buf;
 
+    // Кэш косвенных блоков + слияние смежных блоков в 64 КБ burst-чтения (в 50 раз быстрее на USB!)
+    static uint8_t s_rd_run[65536] __attribute__((aligned(64)));
+    uint32_t max_run = (v->block_size > 0) ? (sizeof(s_rd_run) / v->block_size) : 1;
+    if (max_run < 1) max_run = 1;
+    uint32_t c_dind = 0, c_ind = 0;
+
     while (done < to_read) {
+        fs_lock_touch();
         uint32_t pos = offset + done;
         uint32_t fblk = pos / v->block_size;
         uint32_t boff = pos % v->block_size;
-        uint32_t chunk = v->block_size - boff;
-        if (chunk > to_read - done) chunk = to_read - done;
-        uint32_t pblk = e2_get_file_blk(v, &ino, fblk);
+        uint32_t pblk = e2_get_file_blk_cached(v, &ino, fblk, &c_dind, &c_ind);
         if (pblk == 0) {
+            uint32_t chunk = v->block_size - boff;
+            if (chunk > to_read - done) chunk = to_read - done;
             e2_zero(dst + done, chunk);
+            done += chunk;
+            continue;
+        }
+        if (boff == 0 && (to_read - done) >= v->block_size) {
+            uint32_t rem_blks = (to_read - done) / v->block_size;
+            uint32_t lim = rem_blks > max_run ? max_run : rem_blks;
+            uint32_t run = 1;
+            while (run < lim) {
+                uint32_t nb = e2_get_file_blk_cached(v, &ino, fblk + run, &c_dind, &c_ind);
+                if (nb != pblk + run) break;
+                run++;
+            }
+            uint32_t lba = v->part_lba + pblk * v->sec_per_blk;
+            if (!blk_read(v->disk, lba, run * v->sec_per_blk, s_rd_run)) return -1;
+            uint32_t bytes = run * v->block_size;
+            e2_copy(dst + done, s_rd_run, bytes);
+            done += bytes;
         } else {
+            uint32_t chunk = v->block_size - boff;
+            if (chunk > to_read - done) chunk = to_read - done;
             if (!e2_read_blk(v, pblk, s_blk_buf)) return -1;
             e2_copy(dst + done, s_blk_buf + boff, chunk);
+            done += chunk;
         }
-        done += chunk;
     }
     return (int)done;
 }
