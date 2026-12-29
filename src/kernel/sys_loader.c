@@ -267,8 +267,11 @@ static int api_drv_request_reload(const char* name) {
     return 0;
 }
 
+extern int net_builtin_get_info(void* out_buf);
+
 int drvman_get_net_info(void* out_buf) {
-    if (!out_buf || !g_drv_net_up) return -1;
+    if (!out_buf) return -1;
+    if (!g_drv_net_up) return net_builtin_get_info(out_buf);
     typedef struct {
         uint32_t state;
         uint32_t ip;

@@ -268,7 +268,7 @@ static int rtl_init(void) {
 
     uint8_t bus = 0, slot = 0, func = 0;
     int found = 0;
-    for (uint16_t b = 0; b < 16 && !found; b++) {
+    for (uint16_t b = 0; b < 256 && !found; b++) {
         for (uint8_t s = 0; s < 32 && !found; s++) {
             for (uint8_t f = 0; f < 8; f++) {
                 uint32_t id = g_api->pci_config_read((uint8_t)b, s, f, 0x00);

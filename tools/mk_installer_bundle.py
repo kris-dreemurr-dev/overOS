@@ -17,10 +17,15 @@ PKG_CORE     = 1
 PKG_DESKTOP  = 2
 PKG_OVERGRAM = 4
 PKG_GAMES    = 8
+PKG_TELEGRAM = 16
 
 
 def classify(rel_path: str) -> int:
     low = rel_path.lower()
+    if "telegram.elf" in low or low.startswith("/usr/share/") or low.startswith("/etc/fonts/") or low == "/etc/resolv.conf":
+        return PKG_TELEGRAM
+    if low.startswith("/usr/lib/") and not low.endswith("/libc.so.6"):
+        return PKG_TELEGRAM
     if "overgram" in low:
         return PKG_OVERGRAM
     if any(g in low for g in ("doom", "quake", "overcraft", "ovcraft")):

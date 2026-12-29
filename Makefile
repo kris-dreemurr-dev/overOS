@@ -43,8 +43,13 @@ IMAGE_ASSETS := $(wildcard $(SRC_DIR)/files/icons/*.svg $(SRC_DIR)/files/image/*
 #   oobe      — только первоначальная настройка (OOBE)
 #   ready     — чистая готовая ОС (Europe/Moscow, пользователь admin, пароль 123)
 BOOT_MODE       ?= oobe
+WITH_OFFICIAL_TG ?= 1
 ifeq ($(BOOT_MODE),installer)
+ifeq ($(WITH_OFFICIAL_TG),1)
+PART_SIZE_MB    ?= 448
+else
 PART_SIZE_MB    ?= 64
+endif
 else
 PART_SIZE_MB    ?= 1024
 endif
@@ -499,6 +504,14 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	        cp -f $(SRC_DIR)/posix_apps/posix_hello.elf $(SRC_DIR)/posix_apps/green_triangle.elf $(BUILD_DIR)/live_stage/cmd/bin/ 2>/dev/null || true; \
 	        cp -f /lib64/ld-linux-x86-64.so.2 $(BUILD_DIR)/live_stage/lib64/ 2>/dev/null || true; \
 	        cp -f /usr/lib/libc.so.6 $(BUILD_DIR)/live_stage/usr/lib/ 2>/dev/null || true; \
+	        if [ "$(WITH_OFFICIAL_TG)" = "1" ] && [ -f "/tmp/tg_official/Telegram/Telegram" ] && [ -f "/tmp/tg_real_test.img" ]; then \
+	            echo ">>> Включаем официальный Telegram Desktop (Qt6 + .so + шрифты + XKB) в sysroot.ovr..."; \
+	            cp -f /tmp/tg_official/Telegram/Telegram $(BUILD_DIR)/live_stage/desprogs/telegram.elf; \
+	            mcopy -sn -i /tmp/tg_real_test.img@@1048576 ::usr/lib $(BUILD_DIR)/live_stage/usr/ 2>/dev/null || true; \
+	            mcopy -sn -i /tmp/tg_real_test.img@@1048576 ::usr/share $(BUILD_DIR)/live_stage/usr/ 2>/dev/null || true; \
+	            mcopy -sn -i /tmp/tg_real_test.img@@1048576 ::etc/fonts $(BUILD_DIR)/live_stage/etc/ 2>/dev/null || true; \
+	            mcopy -n -i /tmp/tg_real_test.img@@1048576 ::etc/resolv.conf $(BUILD_DIR)/live_stage/etc/resolv.conf 2>/dev/null || true; \
+	        fi; \
 	        cp -f $(DOOM_PRG) $(BUILD_DIR)/live_stage/programs/DOOM/ 2>/dev/null || true; \
 	        cp -f $(QUAKE_PRG) $(BUILD_DIR)/live_stage/programs/Quake/ 2>/dev/null || true; \
 	        cp -f $(OVCRAFT_PRG) $(OVCRAFT_LL) $(BUILD_DIR)/live_stage/desprogs/overCraft/ 2>/dev/null || true; \

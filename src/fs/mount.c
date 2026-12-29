@@ -265,6 +265,8 @@ int mount_remount_root(int disk, uint32_t lba, int fs_type) {
     return 1;
 }
 
+extern void sleep_ms(uint32_t ms);
+
 int mount_root(void) {
     int fb_disk = -1, fb_fs = FS_FAT32;
     uint32_t fb_lba = 0;
@@ -283,7 +285,11 @@ int mount_root(void) {
         blk_get(disk)->handled = 2;
 
         part_t parts[PART_MAX];
-        int n = part_scan(disk, parts, PART_MAX);
+        int n = 0;
+        for (int tries = 0; tries < 3 && n == 0; tries++) {
+            n = part_scan(disk, parts, PART_MAX);
+            if (n == 0) sleep_ms(80);
+        }
         // Сначала проверяем ext2 / btrfs корневые разделы
         for (int k = 0; k < n; k++) {
             if (parts[k].fs == FS_EXT2) {

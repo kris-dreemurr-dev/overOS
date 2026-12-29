@@ -987,3 +987,27 @@ void cmd_pong(void) {
         }
     }
 }
+
+int net_builtin_get_info(void* out_buf) {
+    if (!out_buf || !rtl_io_base) return -1;
+    typedef struct {
+        uint32_t state;
+        uint32_t ip;
+        uint32_t gateway_ip;
+        uint16_t link_speed;
+    } __attribute__((packed)) k_net_info_t;
+    k_net_info_t* info = (k_net_info_t*)out_buf;
+    uint8_t phy = inb(rtl_io_base + 0x6C);
+    if (!(phy & 0x02)) {
+        info->state = 0;
+        info->ip = 0;
+        info->gateway_ip = 0;
+        info->link_speed = 0;
+    } else {
+        info->state = my_ip ? 2 : 1;
+        info->ip = my_ip;
+        info->gateway_ip = gateway_ip;
+        info->link_speed = 1000;
+    }
+    return 0;
+}

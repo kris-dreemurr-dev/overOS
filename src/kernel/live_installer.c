@@ -47,11 +47,13 @@ extern void sys_reboot(void);
 #define PKG_DESKTOP  2U
 #define PKG_OVERGRAM 4U
 #define PKG_GAMES    8U
+#define PKG_TELEGRAM 16U
 
 #define KEY_1        '1'
 #define KEY_2        '2'
 #define KEY_3        '3'
 #define KEY_4        '4'
+#define KEY_5        '5'
 #define KEY_ENTER    '\n'
 #define KEY_ESC      27
 #define KEY_BS       8
@@ -242,6 +244,7 @@ static int li_read_key(void) {
         if (sc == 0x03) return KEY_2;
         if (sc == 0x04) return KEY_3;
         if (sc == 0x05) return KEY_4;
+        if (sc == 0x06) return KEY_5;
     }
 }
 
@@ -370,8 +373,8 @@ int live_installer_check_and_run(void) {
     // 2. Пошаговый мастер в стиле Windows XP Setup (шаги 0..3)
     int step = 0; // 0=Приветствие, 1=ФС, 2=Размер, 3=Пакеты
     int fs_idx = 1; // 0=FAT32, 1=ext2, 2=btrfs
-    int sz_idx = 1; // 0=256M, 1=512M, 2=1024M, 3=весь диск
-    uint32_t pkgs = PKG_CORE | PKG_DESKTOP | PKG_OVERGRAM;
+    int sz_idx = 2; // 0=256M, 1=512M, 2=1024M, 3=весь диск
+    uint32_t pkgs = PKG_CORE | PKG_DESKTOP | PKG_OVERGRAM | PKG_TELEGRAM;
 
     while (step >= 0 && step <= 3) {
         if (step == 0) {
@@ -444,11 +447,11 @@ int live_installer_check_and_run(void) {
             else if (k == KEY_ENTER) step = 3;
             else if (k == KEY_ESC) { step = -1; break; }
         } else if (step == 3) {
-            xp_draw_chrome("ENTER=Установить   2-4=Вкл/выкл пакет   BACKSPACE=Назад   F3/ESC=Выход", "Шаг 3/3: Пакеты");
+            xp_draw_chrome("ENTER=Установить   2-5=Вкл/выкл пакет   BACKSPACE=Назад   F3/ESC=Выход", "Шаг 3/3: Пакеты");
             kputs_at(44, 70, "Выберите компоненты overOS для распаковки из ОЗУ.", XP_WHITE);
-            kputs_at(44, 96, "Нажимайте цифры 2, 3 или 4 для мгновенного переключения пакетов:", XP_LIGHT);
+            kputs_at(44, 96, "Нажимайте цифры 2-5 для мгновенного переключения пакетов:", XP_LIGHT);
 
-            int by = 136, bh = 216;
+            int by = 136, bh = 246;
             xp_double_box(bx, by, bw, bh, XP_LIGHT);
             kputs_at(bx + 18, by + 16, "Состав устанавливаемой системы:", XP_LIGHT);
 
@@ -458,19 +461,24 @@ int live_installer_check_and_run(void) {
                                                      : "[ ] 2) Desktop Suite (рабочий стол, overFiles, overWeb, overTerm)",
                                (pkgs & PKG_DESKTOP)  ? "ВКЛ" : "ВЫКЛ");
             xp_draw_option_row(bx, bw, by + 114, (pkgs & PKG_OVERGRAM) != 0,
-                               (pkgs & PKG_OVERGRAM) ? "[X] 3) overGram (Telegram MTProto 2.0 клиент)"
-                                                     : "[ ] 3) overGram (Telegram MTProto 2.0 клиент)",
+                               (pkgs & PKG_OVERGRAM) ? "[X] 3) overGram (нативный MTProto 2.0 клиент)"
+                                                     : "[ ] 3) overGram (нативный MTProto 2.0 клиент)",
                                (pkgs & PKG_OVERGRAM) ? "ВКЛ" : "ВЫКЛ");
             xp_draw_option_row(bx, bw, by + 144, (pkgs & PKG_GAMES)    != 0,
                                (pkgs & PKG_GAMES)    ? "[X] 4) Игры (DOOM, Quake 2/3, overCraft)"
                                                      : "[ ] 4) Игры (DOOM, Quake 2/3, overCraft)",
                                (pkgs & PKG_GAMES)    ? "ВКЛ" : "ВЫКЛ");
+            xp_draw_option_row(bx, bw, by + 174, (pkgs & PKG_TELEGRAM) != 0,
+                               (pkgs & PKG_TELEGRAM) ? "[X] 5) Telegram Desktop (официальный клиент, Qt6)"
+                                                     : "[ ] 5) Telegram Desktop (официальный клиент, Qt6)",
+                               (pkgs & PKG_TELEGRAM) ? "ВКЛ" : "ВЫКЛ");
             flush_buffer();
 
             int k = li_read_key();
             if (k == KEY_2) pkgs ^= PKG_DESKTOP;
             else if (k == KEY_3) pkgs ^= PKG_OVERGRAM;
             else if (k == KEY_4) pkgs ^= PKG_GAMES;
+            else if (k == KEY_5) pkgs ^= PKG_TELEGRAM;
             else if (k == KEY_BS) step = 2;
             else if (k == KEY_ENTER) step = 4;
             else if (k == KEY_ESC) { step = -1; break; }
@@ -491,6 +499,7 @@ int live_installer_check_and_run(void) {
 
     int fs_choice = (fs_idx == 0) ? FS_FAT32 : (fs_idx == 1 ? FS_EXT2 : FS_BTRFS);
     uint32_t size_mb = (sz_idx == 0) ? 256 : (sz_idx == 1 ? 512 : (sz_idx == 2 ? 1024 : (disk_mb > 16 ? disk_mb - 4 : 256)));
+    if ((pkgs & PKG_TELEGRAM) && size_mb < 1024 && disk_mb >= 1024) size_mb = 1024;
 
     // 3. Разметка и форматирование с жёлтым XP прогресс-баром
     if (fs_choice == FS_EXT2 || fs_choice == FS_BTRFS) {
