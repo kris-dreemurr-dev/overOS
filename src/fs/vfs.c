@@ -105,11 +105,13 @@ vfs_node_t* vfs_resolve_path(const char* path) {
         return devfs_get_node(p + 4);
     }
 
-    // 2. Для FAT32 проверяем абсолютный путь (с сохранением '/')
+    // 2. Для FAT32/ext2/btrfs проверяем абсолютный путь (файл или каталог!)
     fs_lock();
-    int exists = fs_file_exists(path);
+    int is_dir = fs_dir_exists(path);
+    int exists = is_dir || fs_file_exists(path);
     if (!exists && p != path) {
-        exists = fs_file_exists(p);
+        is_dir = fs_dir_exists(p);
+        exists = is_dir || fs_file_exists(p);
     }
     fs_unlock();
 
@@ -137,10 +139,10 @@ vfs_node_t* vfs_resolve_path(const char* path) {
     }
     if (!node) return NULL;
     kstrncpy(node->name, path, sizeof(node->name));
-    node->type = VFS_FILE;
+    node->type = is_dir ? VFS_DIRECTORY : VFS_FILE;
     node->ops = &g_fat32_ops;
     fs_lock();
-    node->size = fs_file_size(path);
+    node->size = is_dir ? 4096 : fs_file_size(path);
     fs_unlock();
     return node;
 }
@@ -176,9 +178,10 @@ int vfs_sys_open(const char* path, uint32_t flags) {
     task_t* curr = sched_get_current_task();
     if (!curr) return -1;
 
+    file_descriptor_t** fdt = sched_fd_table(curr);
     int user_fd = -1;
     for (int i = 0; i < MAX_FD; i++) {
-        if (curr->fd_table[i] == NULL) { user_fd = i; break; }
+        if (fdt[i] == NULL) { user_fd = i; break; }
     }
     if (user_fd < 0) return -1;
 
@@ -224,15 +227,16 @@ int vfs_sys_open(const char* path, uint32_t flags) {
     file_descriptor_t* desc = vfs_allocate_fd(node, flags);
     if (!desc) return -1;
 
-    curr->fd_table[user_fd] = desc;
+    fdt[user_fd] = desc;
     return user_fd;
 }
 
 int64_t vfs_sys_read(int fd_num, void* buf, uint64_t count) {
     task_t* curr = sched_get_current_task();
-    if (!curr || fd_num < 0 || fd_num >= MAX_FD || !curr->fd_table[fd_num]) return -1;
+    file_descriptor_t** fdt = sched_fd_table(curr);
+    if (!fdt || fd_num < 0 || fd_num >= MAX_FD || !fdt[fd_num]) return -1;
 
-    file_descriptor_t* fd = curr->fd_table[fd_num];
+    file_descriptor_t* fd = fdt[fd_num];
     if (!fd->node || !fd->node->ops || !fd->node->ops->read) return -1;
 
     int64_t ret = fd->node->ops->read(fd->node, fd->offset, count, (uint8_t*)buf);
@@ -242,9 +246,10 @@ int64_t vfs_sys_read(int fd_num, void* buf, uint64_t count) {
 
 int64_t vfs_sys_write(int fd_num, const void* buf, uint64_t count) {
     task_t* curr = sched_get_current_task();
-    if (!curr || fd_num < 0 || fd_num >= MAX_FD || !curr->fd_table[fd_num]) return -1;
+    file_descriptor_t** fdt = sched_fd_table(curr);
+    if (!fdt || fd_num < 0 || fd_num >= MAX_FD || !fdt[fd_num]) return -1;
 
-    file_descriptor_t* fd = curr->fd_table[fd_num];
+    file_descriptor_t* fd = fdt[fd_num];
     if (!fd->node || !fd->node->ops || !fd->node->ops->write) return -1;
 
     int64_t ret = fd->node->ops->write(fd->node, fd->offset, count, (const uint8_t*)buf);
@@ -254,9 +259,10 @@ int64_t vfs_sys_write(int fd_num, const void* buf, uint64_t count) {
 
 int64_t vfs_sys_lseek(int fd_num, int64_t off, int whence) {
     task_t* curr = sched_get_current_task();
-    if (!curr || fd_num < 0 || fd_num >= MAX_FD || !curr->fd_table[fd_num]) return -1;
+    file_descriptor_t** fdt = sched_fd_table(curr);
+    if (!fdt || fd_num < 0 || fd_num >= MAX_FD || !fdt[fd_num]) return -1;
 
-    file_descriptor_t* fd = curr->fd_table[fd_num];
+    file_descriptor_t* fd = fdt[fd_num];
     if (!fd->node) return -1;
 
     int64_t base;
@@ -283,18 +289,20 @@ int64_t vfs_sys_lseek(int fd_num, int64_t off, int whence) {
 
 int vfs_sys_close(int fd_num) {
     task_t* curr = sched_get_current_task();
-    if (!curr || fd_num < 0 || fd_num >= MAX_FD || !curr->fd_table[fd_num]) return -1;
+    file_descriptor_t** fdt = sched_fd_table(curr);
+    if (!fdt || fd_num < 0 || fd_num >= MAX_FD || !fdt[fd_num]) return -1;
 
-    vfs_release_fd(curr->fd_table[fd_num]);
-    curr->fd_table[fd_num] = NULL;
+    vfs_release_fd(fdt[fd_num]);
+    fdt[fd_num] = NULL;
     return 0;
 }
 
 int vfs_sys_ioctl(int fd_num, uint64_t req, uint64_t arg) {
     task_t* curr = sched_get_current_task();
-    if (!curr || fd_num < 0 || fd_num >= MAX_FD || !curr->fd_table[fd_num]) return -1;
+    file_descriptor_t** fdt = sched_fd_table(curr);
+    if (!fdt || fd_num < 0 || fd_num >= MAX_FD || !fdt[fd_num]) return -1;
 
-    file_descriptor_t* fd = curr->fd_table[fd_num];
+    file_descriptor_t* fd = fdt[fd_num];
     if (!fd->node || !fd->node->ops || !fd->node->ops->ioctl) return -1;
 
     return fd->node->ops->ioctl(fd->node, req, arg);

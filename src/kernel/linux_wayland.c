@@ -19,10 +19,10 @@ extern uint16_t screen_width;
 extern uint16_t screen_height;
 
 #define WL_MAX_CONNS   8
-#define WL_MAX_POOLS   8
-#define WL_MAX_BUFS    16
+#define WL_MAX_POOLS   32
+#define WL_MAX_BUFS    64
 #define WL_RX_CAP      8192
-#define WL_TX_CAP      4096
+#define WL_TX_CAP      8192
 
 // Имена глобальных объектов реестра
 #define GNAME_COMPOSITOR    1
@@ -31,6 +31,7 @@ extern uint16_t screen_height;
 #define GNAME_SEAT          4
 #define GNAME_OUTPUT        5
 #define GNAME_SUBCOMPOSITOR 6
+#define GNAME_DATA_DEV_MGR  7
 
 typedef struct {
     uint32_t id;
@@ -51,6 +52,9 @@ typedef struct {
     int      pid;
     int      desktop_pid;
     int32_t  win_id;
+    int32_t  win_w;
+    int32_t  win_h;
+    int32_t  win_shm_id;
 
     // ID объектов Wayland, назначенные клиентом
     uint32_t registry_id;
@@ -61,7 +65,7 @@ typedef struct {
     uint32_t output_id;
     uint32_t pointer_id;
     uint32_t keyboard_id;
-    uint32_t surface_id;
+    uint32_t surface_id;        // wl_surface привязанный к xdg_surface (главное окно!)
     uint32_t xdg_surf_id;
     uint32_t toplevel_id;
     uint32_t pending_buf_id;
@@ -234,26 +238,47 @@ static uint32_t scancode_to_evdev(int32_t sc) {
     return (uint32_t)(sc & 0x7F);
 }
 
+static void wl_ser_puts(const char* s) { (void)s; }
+static void wl_ser_u32(uint32_t v) { (void)v; }
+
 static void handle_commit(task_t* me, wl_conn_t* c) {
     if (!c->pending_buf_id) {
         emit_xdg_configure(c);
         return;
     }
     wl_buf_t* b = find_buf(c, c->pending_buf_id);
-    if (!b || b->shm_id < 0 || b->w <= 0 || b->h <= 0) return;
+    if (!b || b->shm_id < 0 || b->w <= 0 || b->h <= 0) {
+        wl_ser_puts("[wl] commit: bad buf pbid="); wl_ser_u32(c->pending_buf_id);
+        if (b) {
+            wl_ser_puts(" shm="); wl_ser_u32((uint32_t)b->shm_id);
+            wl_ser_puts(" w="); wl_ser_u32((uint32_t)b->w);
+            wl_ser_puts(" h="); wl_ser_u32((uint32_t)b->h);
+        } else {
+            wl_ser_puts(" b=NULL");
+        }
+        wl_ser_puts("\n");
+        return;
+    }
+    if (c->win_id < 0) {
+        wl_ser_puts("[wl] commit NEW WIN w="); wl_ser_u32((uint32_t)b->w);
+        wl_ser_puts(" h="); wl_ser_u32((uint32_t)b->h);
+        wl_ser_puts(" shm="); wl_ser_u32((uint32_t)b->shm_id);
+        wl_ser_puts("\n");
+    }
 
     if (c->desktop_pid <= 0) c->desktop_pid = ipc_lookup(WP_SERVICE_NAME);
     if (c->desktop_pid <= 0) return;
 
+    int32_t eff_w = (b->stride >= b->w * 4 && (b->stride & 3) == 0) ? (b->stride / 4) : b->w;
     if (c->win_id < 0) {
         shm_grant(me, b->shm_id, c->desktop_pid);
         wp_create_t cr;
         wl_zero(&cr, sizeof(cr));
         cr.type   = WP_CREATE;
         cr.shm_id = b->shm_id;
-        cr.w      = b->w;
+        cr.w      = eff_w;
         cr.h      = b->h;
-        cr.flags  = 0;
+        cr.flags  = WP_FLAG_RESIZABLE;
         const char* t = c->title[0] ? c->title : "Wayland ELF";
         for (int i = 0; t[i] && i < 63; i++) cr.title[i] = t[i];
         const char* app = "elf-wayland";
@@ -265,10 +290,28 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
                 if (ipc_recv(me, &rep, 500) <= 0) break;
                 if (rep.len >= sizeof(wp_created_t)) {
                     const wp_created_t* r = (const wp_created_t*)rep.data;
-                    if (r->type == WP_CREATED) { c->win_id = r->win; break; }
+                    if (r->type == WP_CREATED) {
+                        c->win_id     = r->win;
+                        c->win_w      = eff_w;
+                        c->win_h      = b->h;
+                        c->win_shm_id = b->shm_id;
+                        break;
+                    }
                 }
             }
         }
+    } else if (eff_w != c->win_w || b->h != c->win_h || b->shm_id != c->win_shm_id) {
+        shm_grant(me, b->shm_id, c->desktop_pid);
+        wp_newbuf_t nb;
+        nb.type   = WP_RESIZE;
+        nb.win    = c->win_id;
+        nb.shm_id = b->shm_id;
+        nb.w      = eff_w;
+        nb.h      = b->h;
+        ipc_send(me, c->desktop_pid, &nb, sizeof(nb));
+        c->win_w      = eff_w;
+        c->win_h      = b->h;
+        c->win_shm_id = b->shm_id;
     }
 
     if (c->win_id >= 0) {
@@ -279,8 +322,13 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
         ipc_send(me, c->desktop_pid, &cm, sizeof(cm));
     }
 
-    // Сигналим клиенту wl_buffer.release (op 0)
+    // Сигналим клиенту wl_buffer.release (op 0) и wl_surface.frame callback (если запрошен)
     emit_event_hdr(c, b->id, 0, 8);
+    if (c->frame_cb_id) {
+        uint32_t cb = c->frame_cb_id;
+        c->frame_cb_id = 0;
+        emit_callback_done(c, cb, timer_ticks);
+    }
 }
 
 static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
@@ -299,6 +347,7 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             emit_global(c, GNAME_SEAT,          "wl_seat",          5);
             emit_global(c, GNAME_OUTPUT,        "wl_output",        2);
             emit_global(c, GNAME_SUBCOMPOSITOR, "wl_subcompositor", 1);
+            emit_global(c, GNAME_DATA_DEV_MGR,  "wl_data_device_manager", 3);
         }
         return;
     }
@@ -347,9 +396,10 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
         return;
     }
 
-    // wl_compositor
+    // wl_compositor: не перезаписываем surface_id, если уже привязан xdg_surface (Qt6 создаёт доп. surface для курсора!)
     if (obj == c->compositor_id && op == 0 && pay_len >= 4) { // create_surface(id)
-        c->surface_id = w[0];
+        if (!c->xdg_surf_id && !c->surface_id) c->surface_id = w[0];
+        wl_ser_puts("[wl] create_surface id="); wl_ser_u32(w[0]); wl_ser_puts("\n");
         return;
     }
 
@@ -358,6 +408,9 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
         uint32_t pool_id = w[0];
         int32_t  size    = (int32_t)w[1];
         int      shm_id  = pop_shm_id(c);
+        wl_ser_puts("[wl] create_pool id="); wl_ser_u32(pool_id);
+        wl_ser_puts(" sz="); wl_ser_u32((uint32_t)size);
+        wl_ser_puts(" shm="); wl_ser_u32((uint32_t)shm_id); wl_ser_puts("\n");
         for (int i = 0; i < WL_MAX_POOLS; i++) {
             if (c->pools[i].id == 0) {
                 c->pools[i].id     = pool_id;
@@ -373,6 +426,10 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
     wl_pool_t* pool = find_pool(c, obj);
     if (pool) {
         if (op == 0 && pay_len >= 24) { // create_buffer(id, off, w, h, stride, fmt)
+            wl_ser_puts("[wl] create_buf id="); wl_ser_u32(w[0]);
+            wl_ser_puts(" w="); wl_ser_u32(w[2]);
+            wl_ser_puts(" h="); wl_ser_u32(w[3]);
+            wl_ser_puts(" shm="); wl_ser_u32((uint32_t)pool->shm_id); wl_ser_puts("\n");
             for (int i = 0; i < WL_MAX_BUFS; i++) {
                 if (c->bufs[i].id == 0) {
                     c->bufs[i].id     = w[0];
@@ -387,6 +444,8 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             }
         } else if (op == 1) { // destroy
             pool->id = 0;
+        } else if (op == 2 && pay_len >= 4) { // resize(size)
+            pool->size = (int32_t)w[0];
         }
         return;
     }
@@ -395,6 +454,9 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
     if (obj == c->xdg_wm_id) {
         if (op == 2 && pay_len >= 8) { // get_xdg_surface(id, surface)
             c->xdg_surf_id = w[0];
+            c->surface_id  = w[1]; // запоминаем ТОЧНЫЙ wl_surface главного окна!
+            wl_ser_puts("[wl] get_xdg_surface xs="); wl_ser_u32(w[0]);
+            wl_ser_puts(" surf="); wl_ser_u32(w[1]); wl_ser_puts("\n");
         }
         return;
     }
@@ -403,6 +465,7 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
     if (obj == c->xdg_surf_id) {
         if (op == 1 && pay_len >= 4) { // get_toplevel(id)
             c->toplevel_id = w[0];
+            wl_ser_puts("[wl] get_toplevel tl="); wl_ser_u32(w[0]); wl_ser_puts("\n");
             emit_xdg_configure(c);
         }
         return;

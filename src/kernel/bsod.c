@@ -7,6 +7,7 @@
 #include "sched.h"
 #include "notify.h"
 #include "lib_loader.h"
+#include "../memory/vmm.h"
 
 volatile jit_crash_guard_t g_jit_guard = { 0, 0, 0 };
 
@@ -302,6 +303,22 @@ volatile int g_msr_fault = 0;
 
 static const uint64_t* g_exc_frame = 0;
 
+static void bsod_ser_puts(const char* s) {
+    while (s && *s) {
+        uint8_t st;
+        do { __asm__ volatile("inb %1, %0" : "=a"(st) : "Nd"((uint16_t)0x3FD)); } while (!(st & 0x20));
+        __asm__ volatile("outb %0, %1" :: "a"(*s++), "Nd"((uint16_t)0x3F8));
+    }
+}
+static void bsod_ser_hex(uint64_t v) {
+    const char* h = "0123456789abcdef";
+    bsod_ser_puts("0x");
+    for (int i = 60; i >= 0; i -= 4) {
+        char c[2] = { h[(v >> i) & 0xF], 0 };
+        bsod_ser_puts(c);
+    }
+}
+
 void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, uint64_t fault_cs,
                           uint64_t* rip_slot) {
     if (exc_no == 13 && g_msr_probe && rip_slot) {   // #GP во время пробы MSR
@@ -310,6 +327,17 @@ void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, ui
         *rip_slot += 2;
         return;
     }
+    uint64_t cr2 = 0;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    bsod_ser_puts("[EXC] #"); bsod_ser_hex((uint64_t)exc_no);
+    bsod_ser_puts(" CS="); bsod_ser_hex(fault_cs);
+    bsod_ser_puts(" RIP="); bsod_ser_hex(fault_eip);
+    bsod_ser_puts(" RSP="); bsod_ser_hex(fault_esp);
+    bsod_ser_puts(" CR2="); bsod_ser_hex(cr2);
+    if ((fault_cs & 3) == 3 && vmm_user_range_ok(fault_esp, 8)) {
+        bsod_ser_puts(" RET="); bsod_ser_hex(*(const uint64_t*)fault_esp);
+    }
+    bsod_ser_puts("\n");
     // Сбой самой программы — только если CPU был в Ring 3 (CS.RPL == 3). Сбой в Ring 0
     // посреди сисколла — ошибка ядра: убить процесс и жить дальше нельзя, ядро могло
     // держать fs_lock или быть на середине изменения своих структур.
@@ -349,7 +377,13 @@ void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, ui
             uint64_t cr2;
             __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
             crash_report(t->pid, exc_no, fault_eip, cr2, 0);
-            sched_exit_current(-1);
+            extern void sched_kill_thread_group(uint64_t tgid, uint64_t except_pid);
+        task_t* cur = sched_get_current_task();
+        if (cur) {
+            uint64_t tg = cur->tgid ? cur->tgid : cur->pid;
+            sched_kill_thread_group(tg, cur->pid);
+        }
+        sched_exit_current(-1);
         }
         return_from_user_mode(-1);   // страховка: недостижимо для настоящих процессов
         return;

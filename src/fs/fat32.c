@@ -747,7 +747,8 @@ int fat32_read_at(const char* name, uint32_t offset, void* out_buffer, uint32_t 
     if (!fat32_resolve_path_to_entry(name, &entry)) return 0;
     if (entry.attributes & 0x10) return 0; // Папку читать как файл нельзя
 
-    uint32_t cluster = ((uint32_t)entry.cluster_high << 16) | entry.cluster_low;
+    uint32_t start_cluster = ((uint32_t)entry.cluster_high << 16) | entry.cluster_low;
+    uint32_t cluster = start_cluster;
     uint32_t file_size = entry.file_size;
     if (!cluster || offset >= file_size) return 0;
 
@@ -757,11 +758,20 @@ int fat32_read_at(const char* name, uint32_t offset, void* out_buffer, uint32_t 
     uint32_t spc = g_bpb32.sectors_per_cluster;
     uint32_t bpc = spc * 512;
 
-    // Пропускаем кластеры до смещения
-    for (uint32_t skip = offset / bpc; skip > 0; skip--) {
+    // Кэш курсора цепочки кластеров для быстрого последовательного чтения крупных файлов (100+ МБ)
+    static const void* s_rc_vol = 0;
+    static uint32_t s_rc_start = 0, s_rc_idx = 0, s_rc_cur = 0;
+    uint32_t want_idx = offset / bpc;
+    uint32_t skip = want_idx;
+    if (s_rc_vol == (const void*)V && s_rc_start == start_cluster && s_rc_cur >= 2 && want_idx >= s_rc_idx) {
+        cluster = s_rc_cur;
+        skip = want_idx - s_rc_idx;
+    }
+    for (; skip > 0; skip--) {
         cluster = fat32_get_next_cluster(cluster);
         if (cluster < 2 || cluster >= 0x0FFFFFF8) return 0;
     }
+    s_rc_vol = (const void*)V; s_rc_start = start_cluster; s_rc_idx = want_idx; s_rc_cur = cluster;
     uint32_t in_cluster = offset % bpc;
 
     uint8_t* out = (uint8_t*)out_buffer;

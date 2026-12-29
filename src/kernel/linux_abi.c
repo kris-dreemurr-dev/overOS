@@ -138,11 +138,11 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
 #define L_EAFNOSUPPORT 97
 #define L_ECONNREFUSED 111
 
-// Специальные файловые дескрипторы Linux-слоя (не пересекаются с VFS 0..63)
-#define LINUX_FD_BASE   128
-#define LINUX_FD_SLOTS  64
-#define PIPE_BUF_SIZE   2048
-#define EPOLL_MAX_ITEMS 16
+// Специальные файловые дескрипторы Linux-слоя (не пересекаются с VFS 0..127)
+#define LINUX_FD_BASE   200
+#define LINUX_FD_SLOTS  128
+#define PIPE_BUF_SIZE   4096
+#define EPOLL_MAX_ITEMS 32
 
 enum {
     LFD_NONE    = 0,
@@ -154,6 +154,8 @@ enum {
     LFD_EPOLL   = 6,
     LFD_TCP     = 7,
     LFD_UDP     = 8,
+    LFD_TIMERFD = 9,
+    LFD_INOTIFY = 10,
 };
 
 typedef struct {
@@ -182,13 +184,28 @@ typedef struct {
     uint32_t     peer_ip;    // LFD_TCP / LFD_UDP (host-order)
     uint16_t     peer_port;
     uint64_t     ev_counter; // LFD_EVENTFD
+    uint32_t     timer_exp;  // LFD_TIMERFD (timer_ticks когда сработает, 0 = выключен)
+    uint32_t     timer_int;  // LFD_TIMERFD (интервал в мс)
     int          nonblock;
     int          ep_count;
     epoll_item_t ep_items[EPOLL_MAX_ITEMS];
 } linux_fd_t;
 
 static linux_fd_t   s_lfds[LINUX_FD_SLOTS];
-static linux_pipe_t s_pipes[16];
+static linux_pipe_t s_pipes[32];
+
+static void abi_serial_putc(char c) {
+    uint8_t st;
+    do { __asm__ volatile("inb %1, %0" : "=a"(st) : "Nd"((uint16_t)0x3FD)); } while (!(st & 0x20));
+    __asm__ volatile("outb %0, %1" :: "a"(c), "Nd"((uint16_t)0x3F8));
+}
+static void abi_serial_puts(const char* s) { while (s && *s) abi_serial_putc(*s++); }
+static void abi_serial_u64(uint64_t v) {
+    char b[24]; int n = 0;
+    do { b[n++] = (char)('0' + (v % 10)); v /= 10; } while (v && n < 23);
+    while (n) abi_serial_putc(b[--n]);
+}
+static uint8_t s_unimpl_seen[512];
 
 // Анонимные и файловые mmap-области (между INTERP=0x440000000000 и SHM_BASE=0x500000000000)
 #define LINUX_MMAP_BASE 0x0000480000000000ULL
@@ -269,9 +286,10 @@ static void lfd_free(struct task* me, linux_fd_t* s) {
         net_drv_call(2 /* OV_UDP_CLOSE */, (uint64_t)s->net_idx, 0);
     }
     if (s->kind == LFD_MEMFD && s->shm_id >= 0 && me) {
-        shm_destroy(me, s->shm_id);
+        // Не уничтожаем shm_id при close(dup_fd) в libwayland-client (F_DUPFD_CLOEXEC),
+        // т.к. композитор desktop.prg держит отображение этого shm_id
     }
-    if ((s->kind == LFD_PIPE_R || s->kind == LFD_PIPE_W) && s->pipe_idx >= 0 && s->pipe_idx < 16) {
+    if ((s->kind == LFD_PIPE_R || s->kind == LFD_PIPE_W) && s->pipe_idx >= 0 && s->pipe_idx < 32) {
         linux_pipe_t* p = &s_pipes[s->pipe_idx];
         if (s->kind == LFD_PIPE_R && p->readers > 0) p->readers--;
         if (s->kind == LFD_PIPE_W && p->writers > 0) p->writers--;
@@ -540,7 +558,18 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
     return r < 0 ? -L_EBADF : r;
 }
 
-static int64_t lsys_open_path(const char* path, uint32_t flags) {
+static int abi_prefix(const char* s, const char* p) {
+    while (*p) { if (*s++ != *p++) return 0; }
+    return 1;
+}
+
+static int64_t lsys_open_path(task_t* me, const char* path, uint32_t flags) {
+    // Qt6 / Wayland клиенты создают SHM-буферы окна через open("/run/user/0/...", O_CREAT) + fallocate/ftruncate + mmap!
+    if (me && (flags & 0x40) && abi_prefix(path, "/run/user/")) {
+        linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_MEMFD);
+        if (!s) return -L_EMFILE;
+        return s->fd;
+    }
     // Преобразуем Linux-флаги в флаги VFS
     uint32_t vflags = flags & 3;
     if (flags & 0x40) vflags |= O_CREAT;
@@ -550,26 +579,28 @@ static int64_t lsys_open_path(const char* path, uint32_t flags) {
 
 static int64_t lsys_brk(task_t* me, uint64_t new_brk) {
     if (!me) return -L_ENOMEM;
-    if (new_brk == 0 || new_brk < me->heap_start) return (int64_t)me->heap_end;
-    if (new_brk > 0x000043F000000000ULL) return (int64_t)me->heap_end;
+    task_t* leader = (me->is_thread && me->tgid) ? sched_find_task(me->tgid) : me;
+    if (!leader) leader = me;
+    if (new_brk == 0 || new_brk < leader->heap_start) return (int64_t)leader->heap_end;
+    if (new_brk > 0x000043F000000000ULL) return (int64_t)leader->heap_end;
 
-    uint64_t old_end = (me->heap_end + 4095ULL) & ~4095ULL;
+    uint64_t old_end = (leader->heap_end + 4095ULL) & ~4095ULL;
     uint64_t new_end = (new_brk + 4095ULL) & ~4095ULL;
-    uint64_t* pml4 = (uint64_t*)me->cr3;
+    uint64_t* pml4 = (uint64_t*)leader->cr3;
 
     if (new_end > old_end) {
         for (uint64_t va = old_end; va < new_end; va += 4096) {
             void* phys = pmm_alloc_page();
-            if (!phys) return (int64_t)me->heap_end;
+            if (!phys) return (int64_t)leader->heap_end;
             bzero_local((void*)PHYS_TO_VIRT(phys), 4096);
             if (!vmm_map_page(pml4, va, (uint64_t)phys, VMM_FLAG_USER | VMM_FLAG_WRITABLE)) {
                 pmm_free_page(phys);
-                return (int64_t)me->heap_end;
+                return (int64_t)leader->heap_end;
             }
         }
     }
-    me->heap_end = new_brk;
-    return (int64_t)me->heap_end;
+    leader->heap_end = new_brk;
+    return (int64_t)leader->heap_end;
 }
 
 static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
@@ -620,7 +651,8 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
 
     // 2. Файловый mmap (используется ld-linux-x86-64.so.2 для загрузки .so библиотек!)
     if (!is_anon && fd >= 0 && fd < MAX_FD) {
-        file_descriptor_t* f = me->fd_table[fd];
+        file_descriptor_t** fdt = sched_fd_table(me);
+        file_descriptor_t* f = fdt ? fdt[fd] : NULL;
         if (!f || !f->node || !f->node->ops || !f->node->ops->read) return -L_EBADF;
         uint64_t done = 0;
         while (done < len) {
@@ -715,6 +747,7 @@ static int lfd_is_readable(task_t* me, linux_fd_t* s, int wait_ms) {
         return (p->count > 0 || p->writers == 0) ? 1 : 0;
     }
     if (s->kind == LFD_EVENTFD) return s->ev_counter > 0 ? 1 : 0;
+    if (s->kind == LFD_TIMERFD) return (s->timer_exp != 0 && timer_ticks >= s->timer_exp) ? 1 : 0;
     return 0;
 }
 
@@ -724,9 +757,11 @@ static int64_t lsys_fstat(task_t* me, int fd, void* out) {
         fill_linux_stat(out, (uint64_t)(fd + 1), 0020666, 0);
         return 0;
     }
-    if (fd >= 0 && fd < MAX_FD && me && me->fd_table[fd] && me->fd_table[fd]->node) {
-        vfs_node_t* n = me->fd_table[fd]->node;
-        uint32_t mode = (n->type == VFS_CHARDEVICE) ? 0020666 : 0100755;
+    file_descriptor_t** fdt = sched_fd_table(me);
+    if (fd >= 0 && fd < MAX_FD && fdt && fdt[fd] && fdt[fd]->node) {
+        vfs_node_t* n = fdt[fd]->node;
+        uint32_t mode = (n->type == VFS_CHARDEVICE) ? 0020666 :
+                        (n->type == VFS_DIRECTORY)  ? 0040755 : 0100755;
         uint64_t sz = n->size;
         if (n->type == VFS_FILE && sz == 0) {
             fs_lock();
@@ -761,7 +796,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
 
         case 2: // open
             if (!vmm_user_str_ok(a1, 256)) return -L_EFAULT;
-            return lsys_open_path((const char*)a1, (uint32_t)a2);
+            return lsys_open_path(me, (const char*)a1, (uint32_t)a2);
 
         case 3: // close
             if ((int)a1 >= LINUX_FD_BASE) {
@@ -777,11 +812,12 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             if (!vmm_user_str_ok(a1, 256) || !vmm_user_range_ok(a2, 144)) return -L_EFAULT;
             const char* path = (const char*)a1;
             fs_lock();
-            int ex = fs_file_exists(path);
-            uint32_t sz = ex ? fs_file_size(path) : 0;
+            int is_d = fs_dir_exists(path);
+            int ex = is_d || fs_file_exists(path);
+            uint32_t sz = (!is_d && ex) ? fs_file_size(path) : 0;
             fs_unlock();
             if (!ex) return -L_ENOENT;
-            fill_linux_stat((void*)a2, hash_path_ino(path), 0100755, sz);
+            fill_linux_stat((void*)a2, hash_path_ino(path), is_d ? 0040755 : 0100755, sz);
             return 0;
         }
 
@@ -832,8 +868,9 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 17: { // pread64(fd, buf, count, offset) — используется ld.so для чтения заголовков .so
             int fd = (int)a1;
             if (a3 && !vmm_user_range_ok(a2, a3)) return -L_EFAULT;
-            if (fd < 0 || fd >= MAX_FD || !me || !me->fd_table[fd]) return -L_EBADF;
-            file_descriptor_t* f = me->fd_table[fd];
+            file_descriptor_t** fdt = sched_fd_table(me);
+            if (fd < 0 || fd >= MAX_FD || !fdt || !fdt[fd]) return -L_EBADF;
+            file_descriptor_t* f = fdt[fd];
             if (!f->node || !f->node->ops || !f->node->ops->read) return -L_EBADF;
             int64_t rd = f->node->ops->read(f->node, a4, a3, (uint8_t*)a2);
             return rd < 0 ? -L_EINVAL : rd;
@@ -893,11 +930,12 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
 
         case 32: { // dup(oldfd)
             int oldfd = (int)a1;
-            if (oldfd < 0 || oldfd >= MAX_FD || !me || !me->fd_table[oldfd]) return -L_EBADF;
+            file_descriptor_t** fdt = sched_fd_table(me);
+            if (oldfd < 0 || oldfd >= MAX_FD || !fdt || !fdt[oldfd]) return -L_EBADF;
             for (int i = 0; i < MAX_FD; i++) {
-                if (!me->fd_table[i]) {
-                    me->fd_table[i] = me->fd_table[oldfd];
-                    me->fd_table[i]->ref_count++;
+                if (!fdt[i]) {
+                    fdt[i] = fdt[oldfd];
+                    fdt[i]->ref_count++;
                     return i;
                 }
             }
@@ -907,12 +945,13 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 33:   // dup2(oldfd, newfd)
         case 292: { // dup3(oldfd, newfd, flags)
             int oldfd = (int)a1, newfd = (int)a2;
-            if (oldfd < 0 || oldfd >= MAX_FD || newfd < 0 || newfd >= MAX_FD || !me || !me->fd_table[oldfd])
+            file_descriptor_t** fdt = sched_fd_table(me);
+            if (oldfd < 0 || oldfd >= MAX_FD || newfd < 0 || newfd >= MAX_FD || !fdt || !fdt[oldfd])
                 return -L_EBADF;
             if (oldfd == newfd) return newfd;
-            if (me->fd_table[newfd]) vfs_sys_close(newfd);
-            me->fd_table[newfd] = me->fd_table[oldfd];
-            me->fd_table[newfd]->ref_count++;
+            if (fdt[newfd]) vfs_sys_close(newfd);
+            fdt[newfd] = fdt[oldfd];
+            fdt[newfd]->ref_count++;
             return newfd;
         }
 
@@ -1069,8 +1108,12 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return -L_ENOTSOCK;
         }
 
+        case 43:  // accept
+        case 288: // accept4
+            return -L_EAGAIN;
         case 48: // shutdown
         case 49: // bind
+        case 50: // listen (QLocalServer single-instance lock в Telegram Desktop!)
         case 54: // setsockopt
         case 55: // getsockopt
             return 0;
@@ -1115,6 +1158,42 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 72: { // fcntl(fd, cmd, arg)
             int fd = (int)a1;
             int cmd = (int)a2;
+            if (cmd == 0 || cmd == 1030) { // F_DUPFD / F_DUPFD_CLOEXEC (libwayland-client SCM_RIGHTS!)
+                if (fd >= LINUX_FD_BASE) {
+                    linux_fd_t* src = lfd_find(task_tgid(me), fd);
+                    if (!src) return -L_EBADF;
+                    linux_fd_t* dst = lfd_alloc(task_tgid(me), src->kind);
+                    if (!dst) return -L_EMFILE;
+                    dst->shm_id     = src->shm_id;
+                    dst->size       = src->size;
+                    dst->wl_handle  = src->wl_handle;
+                    dst->pipe_idx   = src->pipe_idx;
+                    dst->net_idx    = src->net_idx;
+                    dst->peer_ip    = src->peer_ip;
+                    dst->peer_port  = src->peer_port;
+                    dst->ev_counter = src->ev_counter;
+                    dst->timer_exp  = src->timer_exp;
+                    dst->timer_int  = src->timer_int;
+                    dst->nonblock   = src->nonblock;
+                    if (dst->kind == LFD_PIPE_R && dst->pipe_idx >= 0) s_pipes[dst->pipe_idx].readers++;
+                    if (dst->kind == LFD_PIPE_W && dst->pipe_idx >= 0) s_pipes[dst->pipe_idx].writers++;
+                    return dst->fd;
+                }
+                file_descriptor_t** fdt = sched_fd_table(me);
+                if (fd >= 0 && fd < MAX_FD && fdt && fdt[fd]) {
+                    int min_fd = (int)a3;
+                    if (min_fd < 0) min_fd = 0;
+                    for (int n = min_fd; n < MAX_FD; n++) {
+                        if (!fdt[n]) {
+                            fdt[n] = fdt[fd];
+                            fdt[n]->ref_count++;
+                            return n;
+                        }
+                    }
+                    return -L_EMFILE;
+                }
+                return -L_EBADF;
+            }
             if (cmd == 1 || cmd == 2) return 0; // F_GETFD / F_SETFD
             if (cmd == 3) { // F_GETFL
                 linux_fd_t* s = lfd_find(task_tgid(me), fd);
@@ -1295,9 +1374,10 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return 0;
         }
 
-        case 257: // openat(dirfd, path, flags, mode)
+        case 257: { // openat(dirfd, path, flags, mode)
             if (!vmm_user_str_ok(a2, 256)) return -L_EFAULT;
-            return lsys_open_path((const char*)a2, (uint32_t)a3);
+            return lsys_open_path(me, (const char*)a2, (uint32_t)a3);
+        }
 
         case 262: { // newfstatat(dirfd, path, statbuf, flags)
             if (!vmm_user_str_ok(a2, 256) || !vmm_user_range_ok(a3, 144)) return -L_EFAULT;
@@ -1306,18 +1386,19 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
                 return lsys_fstat(me, (int)a1, (void*)a3);
             }
             fs_lock();
-            int ex = fs_file_exists(path);
-            uint32_t sz = ex ? fs_file_size(path) : 0;
+            int is_d = fs_dir_exists(path);
+            int ex = is_d || fs_file_exists(path);
+            uint32_t sz = (!is_d && ex) ? fs_file_size(path) : 0;
             fs_unlock();
             if (!ex) return -L_ENOENT;
-            fill_linux_stat((void*)a3, hash_path_ino(path), 0100755, sz);
+            fill_linux_stat((void*)a3, hash_path_ino(path), is_d ? 0040755 : 0100755, sz);
             return 0;
         }
 
         case 269: { // faccessat(dirfd, path, mode)
             if (!vmm_user_str_ok(a2, 256)) return -L_EFAULT;
             fs_lock();
-            int ex = fs_file_exists((const char*)a2);
+            int ex = fs_dir_exists((const char*)a2) || fs_file_exists((const char*)a2);
             fs_unlock();
             return ex ? 0 : -L_ENOENT;
         }
@@ -1352,7 +1433,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             if (a4 && vmm_user_range_ok(a4, 16)) {
                 uint64_t* ol = (uint64_t*)a4;
                 if (a2 == 3) { ol[0] = 2ULL * 1024 * 1024; ol[1] = 8ULL * 1024 * 1024; } // RLIMIT_STACK = 2MB (экономит RAM на потоках)
-                else if (a2 == 7) { ol[0] = 64; ol[1] = 64; }                            // RLIMIT_NOFILE
+                else if (a2 == 7) { ol[0] = 256; ol[1] = 256; }                           // RLIMIT_NOFILE
                 else { ol[0] = ~0ULL; ol[1] = ~0ULL; }
             }
             return 0;
@@ -1386,7 +1467,309 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return s->fd;
         }
 
+        // --- Дополнительные Linux сисколлы для Qt6 / GLib / Telegram Desktop ---
+        case 28:  // madvise
+        case 73:  // flock
+        case 74:  // fsync
+        case 75:  // fdatasync
+        case 90:  // chmod
+        case 91:  // fchmod
+        case 92:  // chown
+        case 93:  // fchown
+        case 131: // sigaltstack
+        case 157: // prctl
+        case 280: // utimensat
+            return 0;
+
+        case 285: { // fallocate(fd, mode, offset, len) — Qt6 Wayland выделяет SHM-буфер через fallocate!
+            int fd = (int)a1;
+            uint64_t want = a3 + a4;
+            if (fd >= LINUX_FD_BASE && want > 0 && want <= SHM_MAX_SIZE) {
+                linux_fd_t* s = lfd_find(task_tgid(me), fd);
+                if (s && s->kind == LFD_MEMFD) {
+                    if (s->shm_id >= 0) shm_destroy(me, s->shm_id);
+                    int id = shm_create(me, want);
+                    if (id < 0) return -L_ENOMEM;
+                    s->shm_id = id;
+                    s->size   = want;
+                }
+            }
+            return 0;
+        }
+
+        case 51: // getsockname
+        case 52: { // getpeername
+            if (a2 && a3 && vmm_user_range_ok(a3, 4)) {
+                uint32_t* al = (uint32_t*)a3;
+                if (*al >= 16 && vmm_user_range_ok(a2, 16)) {
+                    uint8_t* sa = (uint8_t*)a2;
+                    for (int i = 0; i < 16; i++) sa[i] = 0;
+                    *(uint16_t*)sa = 2; // AF_INET
+                    *al = 16;
+                }
+            }
+            return 0;
+        }
+
+        case 53: { // socketpair(domain, type, protocol, sv[2])
+            if (!a4 || !vmm_user_range_ok(a4, 8)) return -L_EFAULT;
+            int pi = -1;
+            for (int i = 0; i < 32; i++) if (!s_pipes[i].used) { pi = i; break; }
+            if (pi < 0) return -L_EMFILE;
+            s_pipes[pi].used = 1; s_pipes[pi].rpos = 0; s_pipes[pi].wpos = 0;
+            s_pipes[pi].count = 0; s_pipes[pi].readers = 1; s_pipes[pi].writers = 1;
+            linux_fd_t* r = lfd_alloc(task_tgid(me), LFD_PIPE_R);
+            linux_fd_t* w = lfd_alloc(task_tgid(me), LFD_PIPE_W);
+            if (!r || !w) { s_pipes[pi].used = 0; return -L_EMFILE; }
+            r->pipe_idx = pi; w->pipe_idx = pi;
+            if (a2 & 0x800) { r->nonblock = 1; w->nonblock = 1; }
+            ((int32_t*)a4)[0] = r->fd;
+            ((int32_t*)a4)[1] = w->fd;
+            return 0;
+        }
+
+        case 80: { // chdir(path)
+            if (!vmm_user_str_ok(a1, 256)) return -L_EFAULT;
+            fs_lock();
+            int ok = fs_change_dir((const char*)a1);
+            fs_unlock();
+            return ok ? 0 : -L_ENOENT;
+        }
+
+        case 96: { // gettimeofday(tv, tz)
+            if (a1 && vmm_user_range_ok(a1, 16)) {
+                int64_t* tv = (int64_t*)a1;
+                uint32_t t = timer_ticks;
+                tv[0] = rtc_unix_time();
+                tv[1] = (int64_t)((t % 1000U) * 1000U);
+            }
+            if (a2 && vmm_user_range_ok(a2, 8)) {
+                ((int32_t*)a2)[0] = 0; ((int32_t*)a2)[1] = 0;
+            }
+            return 0;
+        }
+
+        case 229: { // clock_getres(clk_id, res)
+            if (a2 && vmm_user_range_ok(a2, sizeof(linux_timespec_t))) {
+                linux_timespec_t* ts = (linux_timespec_t*)a2;
+                ts->tv_sec = 0; ts->tv_nsec = 1000000;
+            }
+            return 0;
+        }
+
+        case 247: // waitid
+            return -10; // ECHILD
+
+        case 82:   // rename(old, new)
+        case 264:  // renameat(olddirfd, oldpath, newdirfd, newpath)
+        case 316: { // renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
+            const char* oldp = (nr == 82) ? (const char*)a1 : (const char*)a2;
+            const char* newp = (nr == 82) ? (const char*)a2 : (const char*)a4;
+            if (!oldp || !newp || !vmm_user_str_ok((uint64_t)oldp, 256) || !vmm_user_str_ok((uint64_t)newp, 256))
+                return -L_EFAULT;
+            fs_lock();
+            uint32_t sz = fs_file_exists(oldp) ? fs_file_size(oldp) : 0;
+            if (sz > 0 && sz <= 1024 * 1024) {
+                static uint8_t ren_buf[1024 * 1024];
+                int r = fs_read_file(oldp, ren_buf, sz);
+                if (r > 0) {
+                    fs_write_file(newp, ren_buf, (uint32_t)r);
+                    fs_remove_file(oldp);
+                }
+            } else if (fs_file_exists(oldp)) {
+                fs_write_file(newp, "", 0);
+                fs_remove_file(oldp);
+            }
+            fs_unlock();
+            return 0;
+        }
+
+        case 83:   // mkdir(path, mode)
+        case 258: { // mkdirat(dirfd, path, mode)
+            const char* p = (nr == 83) ? (const char*)a1 : (const char*)a2;
+            if (!p || !vmm_user_range_ok((uint64_t)p, 1)) return -L_EFAULT;
+            fs_lock();
+            int ok = fs_make_folder(p);
+            fs_unlock();
+            return ok ? 0 : -L_EINVAL;
+        }
+
+        case 84:   // rmdir
+        case 87:   // unlink
+        case 263: { // unlinkat
+            const char* p = (nr == 263) ? (const char*)a2 : (const char*)a1;
+            if (!p || !vmm_user_range_ok((uint64_t)p, 1)) return -L_EFAULT;
+            fs_lock();
+            fs_remove_file(p);
+            fs_unlock();
+            return 0;
+        }
+
+        case 95:  // umask
+            return 022;
+        case 98: { // getrusage
+            if (a2 && vmm_user_range_ok(a2, 144)) {
+                uint8_t* p = (uint8_t*)a2;
+                for (int i = 0; i < 144; i++) p[i] = 0;
+            }
+            return 0;
+        }
+        case 99: { // sysinfo
+            if (!a1 || !vmm_user_range_ok(a1, 112)) return -L_EFAULT;
+            uint8_t* p = (uint8_t*)a1;
+            for (int i = 0; i < 112; i++) p[i] = 0;
+            *(uint64_t*)(p + 0)  = timer_ticks / 1000;
+            *(uint64_t*)(p + 32) = 1024ULL * 1024 * 1024; // totalram 1GB
+            *(uint64_t*)(p + 40) = 512ULL * 1024 * 1024;  // freeram
+            *(uint32_t*)(p + 104) = 1;                    // mem_unit
+            return 0;
+        }
+        case 110: // getppid
+        case 111: // getpgrp
+        case 112: // setsid
+            return (int64_t)task_tgid(me);
+        case 115: // getgroups
+            return 0;
+        case 118: // getresuid
+        case 120: { // getresgid
+            uint32_t v = (nr == 118) ? (uint32_t)me->uid : (uint32_t)me->gid;
+            if (a1 && vmm_user_range_ok(a1, 4)) *(uint32_t*)a1 = v;
+            if (a2 && vmm_user_range_ok(a2, 4)) *(uint32_t*)a2 = v;
+            if (a3 && vmm_user_range_ok(a3, 4)) *(uint32_t*)a3 = v;
+            return 0;
+        }
+
+        case 137: // statfs
+        case 138: { // fstatfs
+            if (!a2 || !vmm_user_range_ok(a2, 120)) return -L_EFAULT;
+            uint64_t* sf = (uint64_t*)a2;
+            for (int i = 0; i < 15; i++) sf[i] = 0;
+            sf[0] = 0xEF53;   // f_type (EXT2_SUPER_MAGIC)
+            sf[1] = 4096;     // f_bsize
+            sf[2] = 262144;   // f_blocks (1 GB)
+            sf[3] = 131072;   // f_bfree
+            sf[4] = 131072;   // f_bavail
+            sf[5] = 65536;    // f_files
+            sf[6] = 60000;    // f_ffree
+            sf[8] = 255;      // f_namelen
+            sf[9] = 4096;     // f_frsize
+            return 0;
+        }
+
+        case 204: { // sched_getaffinity(pid, cpusetsize, mask)
+            if (!a3 || a2 < 8 || !vmm_user_range_ok(a3, a2)) return -L_EFAULT;
+            uint8_t* m = (uint8_t*)a3;
+            for (uint64_t i = 0; i < a2; i++) m[i] = 0;
+            m[0] = 1; // 1 CPU online
+            return 8;
+        }
+
+        case 217: { // getdents64(fd, dirp, count)
+            if (!a2 || a3 < 32 || !vmm_user_range_ok(a2, a3)) return -L_EFAULT;
+            int fd = (int)a1;
+            file_descriptor_t** fdt = sched_fd_table(me);
+            if (fd < 0 || fd >= MAX_FD || !fdt || !fdt[fd] || !fdt[fd]->node) return -L_EBADF;
+            file_descriptor_t* f = fdt[fd];
+            if (f->offset > 0) return 0; // уже выдали все записи
+            static fs_file_info_t dlist[64];
+            fs_lock();
+            int n = fs_get_dir_files(f->node->name, dlist, 64);
+            fs_unlock();
+            if (n <= 0) { f->offset = 1; return 0; }
+            uint8_t* out = (uint8_t*)a2;
+            uint64_t pos = 0;
+            for (int i = 0; i < n; i++) {
+                const char* nm = dlist[i].clean_name[0] ? dlist[i].clean_name : dlist[i].name;
+                uint64_t nl = 0; while (nm[nl]) nl++;
+                uint16_t reclen = (uint16_t)((19 + nl + 1 + 7) & ~7ULL);
+                if (pos + reclen > a3) break;
+                for (uint16_t z = 0; z < reclen; z++) out[pos + z] = 0;
+                *(uint64_t*)(out + pos + 0) = (uint64_t)(i + 2);          // d_ino
+                *(uint64_t*)(out + pos + 8) = pos + reclen;               // d_off
+                *(uint16_t*)(out + pos + 16) = reclen;                    // d_reclen
+                out[pos + 18] = (dlist[i].attr & 0x10) ? 4 : 8;           // DT_DIR(4) / DT_REG(8)
+                for (uint64_t k = 0; k < nl; k++) out[pos + 19 + k] = (uint8_t)nm[k];
+                pos += reclen;
+            }
+            f->offset = 1;
+            return (int64_t)pos;
+        }
+
+        case 253: // inotify_init
+        case 294: { // inotify_init1
+            linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_INOTIFY);
+            if (!s) return -L_EMFILE;
+            return s->fd;
+        }
+        case 254: // inotify_add_watch
+            return 1;
+        case 255: // inotify_rm_watch
+            return 0;
+
+        case 283: { // timerfd_create(clockid, flags)
+            linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_TIMERFD);
+            if (!s) return -L_EMFILE;
+            if (a2 & 0x800) s->nonblock = 1;
+            return s->fd;
+        }
+        case 286: { // timerfd_settime(fd, flags, new_value, old_value)
+            linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
+            if (!s || s->kind != LFD_TIMERFD) return -L_EBADF;
+            if (a3 && vmm_user_range_ok(a3, 32)) {
+                const int64_t* nv = (const int64_t*)a3;
+                uint64_t int_ms = (uint64_t)nv[0] * 1000ULL + (uint64_t)nv[1] / 1000000ULL;
+                uint64_t val_ms = (uint64_t)nv[2] * 1000ULL + (uint64_t)nv[3] / 1000000ULL;
+                s->timer_int = (uint32_t)int_ms;
+                s->timer_exp = val_ms ? (timer_ticks + (uint32_t)val_ms) : 0;
+            }
+            return 0;
+        }
+        case 287: { // timerfd_gettime
+            if (a2 && vmm_user_range_ok(a2, 32)) {
+                uint8_t* p = (uint8_t*)a2;
+                for (int i = 0; i < 32; i++) p[i] = 0;
+            }
+            return 0;
+        }
+
+        case 332: { // statx(dirfd, pathname, flags, mask, statxbuf)
+            if (!a5 || !vmm_user_range_ok(a5, 256)) return -L_EFAULT;
+            const char* p = (const char*)a2;
+            uint64_t sz = 0;
+            int is_dir = 0, exists = 0;
+            if (p && vmm_user_range_ok((uint64_t)p, 1) && p[0]) {
+                fs_lock();
+                if (fs_dir_exists(p)) { exists = 1; is_dir = 1; }
+                else if (fs_file_exists(p)) { exists = 1; sz = fs_file_size(p); }
+                fs_unlock();
+            } else if ((int)a1 >= 0 && (int)a1 < MAX_FD) {
+                file_descriptor_t** fdt = sched_fd_table(me);
+                if (fdt && fdt[(int)a1] && fdt[(int)a1]->node) {
+                    exists = 1;
+                    is_dir = (fdt[(int)a1]->node->type == VFS_DIRECTORY);
+                    sz = fdt[(int)a1]->node->size;
+                }
+            }
+            if (!exists) return -L_ENOENT;
+            uint8_t* stx = (uint8_t*)a5;
+            for (int i = 0; i < 256; i++) stx[i] = 0;
+            *(uint32_t*)(stx + 0)  = 0x7FFU;                              // stx_mask
+            *(uint32_t*)(stx + 4)  = 4096;                                // stx_blksize
+            *(uint32_t*)(stx + 16) = 1;                                   // stx_nlink
+            *(uint16_t*)(stx + 28) = is_dir ? 0040755 : 0100644;          // stx_mode
+            *(uint64_t*)(stx + 32) = 100;                                 // stx_ino
+            *(uint64_t*)(stx + 40) = sz;                                  // stx_size
+            *(uint64_t*)(stx + 48) = (sz + 511) / 512;                    // stx_blocks
+            return 0;
+        }
+
         default:
+            if (nr < 512 && !s_unimpl_seen[nr]) {
+                s_unimpl_seen[nr] = 1;
+                abi_serial_puts("[linux_abi] unimpl syscall ");
+                abi_serial_u64(nr);
+                abi_serial_puts("\n");
+            }
             return -L_ENOSYS;
     }
 }

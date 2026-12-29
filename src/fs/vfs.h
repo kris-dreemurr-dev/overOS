@@ -5,9 +5,9 @@
 #include <stddef.h>
 #include "../kernel/config.h"
 
-#define MAX_FD          64
-#define MAX_VFS_NODES   128
-#define MAX_GLOBAL_FDS  256
+#define MAX_FD          128
+#define MAX_VFS_NODES   512
+#define MAX_GLOBAL_FDS  512
 
 // Типы узлов
 #define VFS_FILE        0x01

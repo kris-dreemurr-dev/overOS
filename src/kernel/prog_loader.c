@@ -9,7 +9,9 @@
 
 extern void kputs(const char* str, uint32_t color);
 extern void flush_buffer(void);
-extern int  fs_read_file(const char* filename, uint8_t* buffer, uint32_t max_size);
+extern int      fs_read_file(const char* filename, uint8_t* buffer, uint32_t max_size);
+extern int      fs_read_at(const char* filename, uint32_t offset, void* out_buffer, uint32_t max_bytes);
+extern uint32_t fs_file_size(const char* filename);
 extern int  fs_change_dir(const char* dir);
 extern int  fs_go_root(void);
 extern void fs_lock(void);
@@ -67,13 +69,14 @@ typedef struct {
     uint64_t p_align;
 } __attribute__((packed)) elf64_phdr_t;
 
-static int prg_parse_elf_at(const uint8_t* buf, int bytes, uint64_t pie_base, prg_image_t* out) {
+static int prg_parse_elf_at(const uint8_t* buf, uint64_t bytes, const char* stream_path,
+                            uint64_t pie_base, prg_image_t* out) {
     const elf64_ehdr_t* eh = (const elf64_ehdr_t*)buf;
-    uint64_t stack_size = 512 * 1024;
+    uint64_t stack_size = 2 * 1024 * 1024; // 2 МБ стек для крупных ELF (Qt6 / Telegram)
     if (eh->e_ident[4] != 2 || eh->e_ident[5] != 1) return -2;           // не ELF64 LE
     if ((eh->e_type != 2 && eh->e_type != 3) || eh->e_machine != 62) return -2; // ET_EXEC / ET_DYN x86_64
     if (eh->e_phnum == 0 || eh->e_phentsize < sizeof(elf64_phdr_t)) return -2;
-    if (eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > (uint64_t)bytes) return -2;
+    if (eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > bytes) return -2;
 
     out->elf_interp[0] = '\0';
     uint64_t min_v = ~0ULL, max_v = 0;
@@ -83,10 +86,15 @@ static int prg_parse_elf_at(const uint8_t* buf, int bytes, uint64_t pie_base, pr
         const elf64_phdr_t* ph = (const elf64_phdr_t*)(buf + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
         if (ph->p_type == 3) { // PT_INTERP
             if (ph->p_filesz > 0 && ph->p_filesz < sizeof(out->elf_interp) &&
-                ph->p_offset + ph->p_filesz <= (uint64_t)bytes) {
-                for (uint64_t k = 0; k < ph->p_filesz; k++)
-                    out->elf_interp[k] = (char)buf[ph->p_offset + k];
-                out->elf_interp[ph->p_filesz] = '\0';
+                ph->p_offset + ph->p_filesz <= bytes) {
+                if (stream_path) {
+                    int r = fs_read_at(stream_path, (uint32_t)ph->p_offset, out->elf_interp, (uint32_t)ph->p_filesz);
+                    if (r > 0) out->elf_interp[r < (int)sizeof(out->elf_interp) ? r : (int)sizeof(out->elf_interp) - 1] = '\0';
+                } else {
+                    for (uint64_t k = 0; k < ph->p_filesz; k++)
+                        out->elf_interp[k] = (char)buf[ph->p_offset + k];
+                    out->elf_interp[ph->p_filesz] = '\0';
+                }
             }
             continue;
         }
@@ -181,7 +189,7 @@ int prg_parse_image(const uint8_t* buf, int bytes, prg_image_t* out) {
     // --- Нативный ELF64 (ET_EXEC или ET_DYN PIE, статический или с PT_INTERP) ---
     if (bytes >= (int)sizeof(elf64_ehdr_t) &&
         buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
-        return prg_parse_elf_at(buf, bytes, PROG_LOAD_BASE, out);
+        return prg_parse_elf_at(buf, (uint64_t)bytes, NULL, PROG_LOAD_BASE, out);
     }
 
     if (bytes >= (int)sizeof(devos_prg_header_t) &&
@@ -241,6 +249,14 @@ int prg_map_image(uint64_t* pml4, const prg_image_t* img) {
     return 0;
 }
 
+static void elf_ser_puts(const char* s) {
+    while (s && *s) {
+        uint8_t st;
+        do { __asm__ volatile("inb %1, %0" : "=a"(st) : "Nd"((uint16_t)0x3FD)); } while (!(st & 0x20));
+        __asm__ volatile("outb %0, %1" :: "a"(*s++), "Nd"((uint16_t)0x3F8));
+    }
+}
+
 // Создаёт процесс из файла (без ожидания): общий путь для оболочки и sys_spawn.
 // uid/gid — от чьего имени запускать (право X проверяется для них). *err — PROG_E* при неудаче.
 task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int allow_desktop_app, int* err) {
@@ -252,13 +268,33 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
 
     fs_lock();
 
-    // 1. Читаем бинарник в буфер (kernel_temp_buf общий — fs_lock держим до копирования)
-    int bytes = fs_read_file(filename, kernel_temp_buf, sizeof(kernel_temp_buf));
-    if (bytes <= 0) { fs_unlock(); *err = PROG_ENOENT; return NULL; }
-
-    // 2. Анализ и проверка заголовка (недоверенные данные из файла)
+    // 1. Проверяем размер файла: крупные ELF64 (> 4 МБ, напр. Telegram Desktop 266 МБ)
+    //    читаем потоково чанками через fs_read_at, не требуя гигантского буфера.
+    uint32_t file_sz = fs_file_size(filename);
+    int stream_elf = 0;
     prg_image_t img;
-    if (prg_parse_image(kernel_temp_buf, bytes, &img) != 0) { fs_unlock(); *err = PROG_ENOEXEC; return NULL; }
+    if (file_sz > sizeof(kernel_temp_buf)) {
+        elf_ser_puts("[elf] stream-loading large ELF: "); elf_ser_puts(filename); elf_ser_puts("\n");
+        int hdr_bytes = fs_read_at(filename, 0, kernel_temp_buf, 65536);
+        if (hdr_bytes < (int)sizeof(elf64_ehdr_t) ||
+            kernel_temp_buf[0] != 0x7F || kernel_temp_buf[1] != 'E' ||
+            kernel_temp_buf[2] != 'L' || kernel_temp_buf[3] != 'F') {
+            fs_unlock();
+            *err = PROG_ENOEXEC;
+            return NULL;
+        }
+        for (uint64_t z = 0; z < sizeof(img); z++) ((uint8_t*)&img)[z] = 0;
+        if (prg_parse_elf_at(kernel_temp_buf, (uint64_t)file_sz, filename, PROG_LOAD_BASE, &img) != 0) {
+            fs_unlock();
+            *err = PROG_ENOEXEC;
+            return NULL;
+        }
+        stream_elf = 1;
+    } else {
+        int bytes = fs_read_file(filename, kernel_temp_buf, sizeof(kernel_temp_buf));
+        if (bytes <= 0) { fs_unlock(); *err = PROG_ENOENT; return NULL; }
+        if (prg_parse_image(kernel_temp_buf, bytes, &img) != 0) { fs_unlock(); *err = PROG_ENOEXEC; return NULL; }
+    }
     if ((img.flags & PRG_FLAG_DESKTOP) && !allow_desktop_app) { fs_unlock(); *err = PROG_ENOEXEC; return NULL; }
 
     // 3. Адресное пространство и страницы
@@ -274,9 +310,7 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     // 4. Копирование образа
     uint64_t original_cr3;
     uint64_t cp_flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
     __asm__ volatile("mov %%cr3, %0" : "=r"(original_cr3));
-    vmm_switch_directory(proc_pml4);
 
     uint8_t* target = (uint8_t*)img.load_base;
     uint64_t user_sp = img.stack_top;
@@ -285,25 +319,63 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
 
     if (img.is_elf) {
         uint64_t total_img = (uint64_t)img.image_pages * 4096;
-        for (uint64_t i = 0; i < total_img; i++) target[i] = 0;
-        for (uint8_t s = 0; s < img.elf_seg_count; s++) {
-            uint8_t* dst = (uint8_t*)img.elf_segs[s].vaddr;
-            uint8_t* src = kernel_temp_buf + img.elf_segs[s].offset;
-            for (uint64_t i = 0; i < img.elf_segs[s].filesz; i++) dst[i] = src[i];
+        if (stream_elf) {
+            // Потоковая загрузка крупного ELF64 чанками по 4 МБ с включёнными прерываниями на I/O
+            __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
+            vmm_switch_directory(proc_pml4);
+            for (uint64_t i = 0; i < total_img; i += 8) *(uint64_t*)(target + i) = 0;
+            __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
+            __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
+
+            for (uint8_t s = 0; s < img.elf_seg_count; s++) {
+                uint64_t done = 0;
+                uint64_t seg_fsz = img.elf_segs[s].filesz;
+                uint64_t next_dot = 16ULL * 1024 * 1024;
+                while (done < seg_fsz) {
+                    uint64_t chunk = seg_fsz - done;
+                    if (chunk > (4 * 1024 * 1024)) chunk = 4 * 1024 * 1024;
+                    int rd = fs_read_at(filename, (uint32_t)(img.elf_segs[s].offset + done),
+                                        kernel_temp_buf, (uint32_t)chunk);
+                    if (rd <= 0) break;
+                    __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
+                    vmm_switch_directory(proc_pml4);
+                    uint8_t* dst = (uint8_t*)(img.elf_segs[s].vaddr + done);
+                    uint64_t n = (uint64_t)rd;
+                    uint64_t i = 0;
+                    for (; i + 8 <= n; i += 8) *(uint64_t*)(dst + i) = *(const uint64_t*)(kernel_temp_buf + i);
+                    for (; i < n; i++) dst[i] = kernel_temp_buf[i];
+                    __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
+                    __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
+                    done += n;
+                    if (done >= next_dot) { elf_ser_puts("."); next_dot += 16ULL * 1024 * 1024; }
+                }
+            }
+            __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
+            vmm_switch_directory(proc_pml4);
+            elf_ser_puts("\n[elf] stream-load segments DONE, loading interp...\n");
+        } else {
+            __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
+            vmm_switch_directory(proc_pml4);
+            for (uint64_t i = 0; i < total_img; i++) target[i] = 0;
+            for (uint8_t s = 0; s < img.elf_seg_count; s++) {
+                uint8_t* dst = (uint8_t*)img.elf_segs[s].vaddr;
+                uint8_t* src = kernel_temp_buf + img.elf_segs[s].offset;
+                for (uint64_t i = 0; i < img.elf_segs[s].filesz; i++) dst[i] = src[i];
+            }
         }
 
         // Если указан PT_INTERP (динамический ELF -> /lib64/ld-linux-x86-64.so.2):
         // грузим интерпретатор в INTERP_LOAD_BASE, а релокациями займётся сам ld.so.
         if (img.elf_interp[0]) {
             __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
+            __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
             int ibytes = fs_read_file(img.elf_interp, kernel_temp_buf, sizeof(kernel_temp_buf));
             if (ibytes <= 0)
                 ibytes = fs_read_file("/lib/ld-linux-x86-64.so.2", kernel_temp_buf, sizeof(kernel_temp_buf));
             prg_image_t interp;
-            if (ibytes <= 0 || prg_parse_elf_at(kernel_temp_buf, ibytes, INTERP_LOAD_BASE, &interp) != 0) {
+            if (ibytes <= 0 || prg_parse_elf_at(kernel_temp_buf, (uint64_t)ibytes, NULL, INTERP_LOAD_BASE, &interp) != 0) {
                 vmm_destroy_address_space(proc_pml4);
                 fs_unlock();
-                __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
                 *err = PROG_ENOEXEC;
                 return NULL;
             }
@@ -315,12 +387,13 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
                     if (p) pmm_free_page(p);
                     vmm_destroy_address_space(proc_pml4);
                     fs_unlock();
-                    __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
                     *err = PROG_ENOMEM;
                     return NULL;
                 }
             }
+            __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
             vmm_switch_directory(proc_pml4);
+            elf_ser_puts("[elf] stream-load segments DONE, loading interp...\n");
             uint8_t* itgt = (uint8_t*)interp.load_base;
             for (uint64_t i = 0; i < (uint64_t)interp.image_pages * 4096; i++) itgt[i] = 0;
             for (uint8_t s = 0; s < interp.elf_seg_count; s++) {
@@ -378,13 +451,22 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
         static const char* const k_envs[] = {
             "XDG_RUNTIME_DIR=/run/user/0",
             "WAYLAND_DISPLAY=wayland-0",
+            "QT_QPA_PLATFORM=wayland",
+            "QT_QPA_PLATFORMTHEME=generic",
+            "QT_QUICK_BACKEND=software",
+            "QT_WAYLAND_DISABLE_WINDOWDECORATION=1",
+            "TDESKTOP_DISABLE_GTK_INTEGRATION=1",
+            "TDESKTOP_DISABLE_DBUS_INTEGRATION=1",
+            "XDG_CONFIG_HOME=/home/admin",
+            "XDG_DATA_HOME=/home/admin",
+            "XDG_CACHE_HOME=/home/admin",
             "LD_LIBRARY_PATH=/usr/lib:/lib:/lib64",
             "TERM=linux",
-            "HOME=/",
+            "HOME=/home/admin",
             "PATH=/cmd/bin:/programs"
         };
         const int nenv = (int)(sizeof(k_envs) / sizeof(k_envs[0]));
-        uint64_t env_ptrs[8];
+        uint64_t env_ptrs[20];
         for (int e = 0; e < nenv; e++) PUSH_STR(env_ptrs[e], k_envs[e]);
         #undef PUSH_STR
 
@@ -421,6 +503,8 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
         w[idx++] = 25; w[idx++] = rand_va;            // AT_RANDOM
         w[idx++] = 0;  w[idx++] = 0;                  // AT_NULL
     } else {
+        __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
+        vmm_switch_directory(proc_pml4);
         uint8_t* src = kernel_temp_buf + img.payload_offset;
         for (uint64_t i = 0; i < img.payload_bytes; i++) target[i] = src[i];
         for (uint64_t i = img.payload_bytes; i < (uint64_t)img.image_pages * 4096; i++) target[i] = 0;

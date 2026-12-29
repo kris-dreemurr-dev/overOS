@@ -107,7 +107,7 @@ void* pmm_alloc_page(void) {
 
 void pmm_free_page(void* p) {
     if (!p) return; // Защита от free(NULL)
-    uint64_t addr = (uint64_t)p;
+    uint64_t addr = virt_to_phys((uint64_t)p);
     uint64_t bit = addr / PAGE_SIZE;
     
     // Никогда не освобождаем страницу 0 и защищаем границы массива

@@ -479,10 +479,11 @@ static void user_task_entry(void) {
 
 task_t* sched_spawn_process(const char* name, uint64_t cr3, uint64_t mem_size,
                             uint64_t user_entry, uint64_t user_stack_top, uint64_t heap_start) {
-    task_t* t = (task_t*)pmm_alloc_page();
-    if (!t) return NULL;
+    void* t_phys = pmm_alloc_page();
+    if (!t_phys) return NULL;
+    task_t* t = (task_t*)PHYS_TO_VIRT(t_phys);
     void* kst_phys = pmm_alloc_pages(PROC_KSTACK_SIZE / 4096);
-    if (!kst_phys) { pmm_free_page(t); return NULL; }
+    if (!kst_phys) { pmm_free_page(t_phys); return NULL; }
     void* stack = (void*)PHYS_TO_VIRT(kst_phys);
 
     t->pid = next_pid++;
@@ -564,15 +565,25 @@ __attribute__((naked)) static void thread_child_resume(void) {
     );
 }
 
+file_descriptor_t** sched_fd_table(task_t* t) {
+    if (!t) return NULL;
+    if (t->is_thread && t->tgid) {
+        task_t* leader = sched_find_task(t->tgid);
+        if (leader) return leader->fd_table;
+    }
+    return t->fd_table;
+}
+
 task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
                            uint64_t tls, uint64_t parent_tidptr, uint64_t child_tidptr, uint64_t flags) {
     task_t* parent = current_task;
     if (!parent || !regs_frame || !child_stack) return NULL;
 
-    task_t* t = (task_t*)pmm_alloc_page();
-    if (!t) return NULL;
+    void* t_phys = pmm_alloc_page();
+    if (!t_phys) return NULL;
+    task_t* t = (task_t*)PHYS_TO_VIRT(t_phys);
     void* kst_phys = pmm_alloc_pages(PROC_KSTACK_SIZE / 4096);
-    if (!kst_phys) { pmm_free_page(t); return NULL; }
+    if (!kst_phys) { pmm_free_page(t_phys); return NULL; }
     void* stack = (void*)PHYS_TO_VIRT(kst_phys);
 
     t->pid = next_pid++;
@@ -598,13 +609,7 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
     kstrncpy(t->cwd, parent->cwd, sizeof(t->cwd));
     kstrncpy(t->exe, parent->exe, sizeof(t->exe));
 
-    // Наследуем открытые файловые дескрипторы
-    for (int i = 0; i < MAX_FD; i++) {
-        if (parent->fd_table[i]) {
-            t->fd_table[i] = parent->fd_table[i];
-            t->fd_table[i]->ref_count++;
-        }
-    }
+    // Потоки разделяют таблицу FD лидера группы (CLONE_FILES) через sched_fd_table()
 
     // Записываем TID в память пользователя по флагам CLONE_PARENT_SETTID / CLONE_CHILD_SETTID
     if ((flags & 0x00100000ULL) && parent_tidptr && vmm_user_range_ok(parent_tidptr, 4))
@@ -787,17 +792,19 @@ int sched_wait_child(task_t* child) {
     __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
 
     // --- VFS: закрываем и освобождаем все открытые файловые дескрипторы ---
-    for (int i = 0; i < MAX_FD; i++) {
-        if (child->fd_table[i]) {
-            vfs_release_fd(child->fd_table[i]);
-            child->fd_table[i] = NULL;
+    if (!child->is_thread) {
+        for (int i = 0; i < MAX_FD; i++) {
+            if (child->fd_table[i]) {
+                vfs_release_fd(child->fd_table[i]);
+                child->fd_table[i] = NULL;
+            }
         }
     }
 
     // Освобождаем ресурсы процесса (он уже не исполняется: ушёл в ZOMBIE и отдал CPU)
     uint64_t cur_cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
-    if (child->cr3 && child->cr3 != cur_cr3)
+    if (!child->is_thread && child->cr3 && child->cr3 != cur_cr3)
         vmm_destroy_address_space((uint64_t*)child->cr3);
 
     uint64_t kst_phys = virt_to_phys(child->kstack_bottom);
@@ -981,6 +988,15 @@ void sched_sleep_ms(uint32_t ms) {
 // от композитора не придёт никогда.
 void sched_release_space(task_t* t) {
     if (!t || t->mm_freed) return;
+
+    // Потоки (CLONE_VM | CLONE_FILES) разделяют CR3 и fd_table с лидером группы:
+    // при их выходе НЕЛЬЗЯ уничтожать общее адресное пространство!
+    if (t->is_thread) {
+        t->mm_freed = 1;
+        t->cr3 = 0;
+        t->mem_size = 4096 + (t->kstack_bottom ? PROC_KSTACK_SIZE : 0);
+        return;
+    }
 
     uint64_t cur_cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));

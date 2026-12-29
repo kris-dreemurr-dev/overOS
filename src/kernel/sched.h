@@ -130,6 +130,7 @@ task_t* sched_spawn_process(const char* name, uint64_t cr3, uint64_t mem_size,
 task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
                            uint64_t tls, uint64_t parent_tidptr, uint64_t child_tidptr, uint64_t flags);
 void    sched_kill_thread_group(uint64_t tgid, uint64_t except_pid);
+file_descriptor_t** sched_fd_table(task_t* t);
 int     sched_wait_child(task_t* child);   // родитель спит до завершения; освобождает всё, возвращает код выхода
 
 // То же самое, но по PID (для sys_waitpid из Ring 3, где task_t* недоступен).

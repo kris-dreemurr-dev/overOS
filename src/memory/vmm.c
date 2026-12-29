@@ -376,15 +376,21 @@ static int vmm_user_page_ok(uint64_t* pml4, uint64_t va) {
     const uint64_t need = VMM_FLAG_PRESENT | VMM_FLAG_USER;
     uint64_t e = pml4[PML4_INDEX(va)];
     if ((e & need) != need) return 0;
-    uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(e & ~0xFFFULL);
+    uint64_t p_pdpt = e & 0x000FFFFFFFFFF000ULL;
+    if (p_pdpt >= vmm_dmap_limit()) return 0;
+    uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(p_pdpt);
     e = pdpt[PDPT_INDEX(va)];
     if ((e & need) != need) return 0;
     if (e & 0x80) return 1;                        // 1 ГБ страница
-    uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+    uint64_t p_pd = e & 0x000FFFFFFFFFF000ULL;
+    if (p_pd >= vmm_dmap_limit()) return 0;
+    uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(p_pd);
     e = pd[PD_INDEX(va)];
     if ((e & need) != need) return 0;
     if (e & 0x80) return 1;                        // 2 МБ страница
-    uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+    uint64_t p_pt = e & 0x000FFFFFFFFFF000ULL;
+    if (p_pt >= vmm_dmap_limit()) return 0;
+    uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(p_pt);
     e = pt[PT_INDEX(va)];
     return (e & need) == need;
 }
