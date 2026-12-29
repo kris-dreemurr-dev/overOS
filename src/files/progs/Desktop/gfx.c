@@ -644,6 +644,36 @@ void gfx_blit_round(int x, int y, int w, int h, const uint32_t* src, int r, int 
     }
 }
 
+// Альфа-композитинг буфера ARGB8888 (premultiplied alpha, как в Wayland CSD):
+// a==0 пропускаем (прозрачные тени/углы), a==255 копируем напрямую, 1..254 смешиваем.
+void gfx_blit_argb(int x, int y, int w, int h, const uint32_t* src) {
+    int x0 = x < 0 ? 0 : x;
+    int x1 = x + w;
+    if (x1 > (int)g_screen_w) x1 = (int)g_screen_w;
+    if (x0 >= x1) return;
+    for (int row = 0; row < h; row++) {
+        int py = y + row;
+        if (py < 0 || py >= (int)g_screen_h) continue;
+        const uint32_t* srow = &src[(uint32_t)row * (uint32_t)w];
+        uint32_t* drow = &g_backbuffer[py * g_screen_w];
+        for (int px = x0; px < x1; px++) {
+            uint32_t s = srow[px - x];
+            uint32_t a = s >> 24;
+            if (a == 0) continue;
+            if (a == 255) { drow[px] = s; continue; }
+            uint32_t inv = 255U - a;
+            uint32_t d = drow[px];
+            uint32_t r = ((s >> 16) & 0xFF) + ((((d >> 16) & 0xFF) * inv) >> 8);
+            uint32_t g = ((s >> 8)  & 0xFF) + ((((d >> 8)  & 0xFF) * inv) >> 8);
+            uint32_t b = (s & 0xFF)         + (((d & 0xFF) * inv) >> 8);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            drow[px] = 0xFF000000U | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 // Отрезок (кнопки окна рисуются линиями, а не картинками)
 void gfx_line(int x0, int y0, int x1, int y1, uint32_t color) {
     int dx = x1 - x0, dy = y1 - y0;

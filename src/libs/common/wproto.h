@@ -30,6 +30,8 @@
 #define WP_NOTIFY       8      // показать уведомление (окно для этого не нужно)
 #define WP_NOTIFY_CLOSE 9      // убрать своё уведомление
 #define WP_GRAB         10     // захватить мышь (игры): курсор прячется, приходят WP_EV_MOTION
+#define WP_BEGIN_MOVE   11     // интерактивное перетаскивание окна (CSD / Wayland xdg_toplevel.move)
+#define WP_SET_STATE    12     // сменить состояние окна (свернуть / развернуть / восстановить)
 
 // --- Композитор -> клиент ---
 #define WP_CREATED      100
@@ -51,6 +53,17 @@
 // Флаги окна
 #define WP_FLAG_FILE_BROWSER 0x01   // контекстное меню "создать файл/папку" (вместо угадывания по заголовку)
 #define WP_FLAG_RESIZABLE    0x02   // окно умеет перерисовываться под другой размер (кнопка «развернуть»)
+#define WP_FLAG_BORDERLESS   0x04   // клиентские декорации (CSD): окно рисует шапку и тени само (ARGB8888)
+
+#define WP_STATE_MINIMIZE    1
+#define WP_STATE_MAXIMIZE    2
+#define WP_STATE_UNMAXIMIZE  3
+
+typedef struct {
+    uint32_t type;           // WP_SET_STATE
+    int32_t  win;
+    int32_t  state;          // WP_STATE_*
+} wp_state_t;
 
 typedef struct {
     uint32_t type;           // WP_CREATE

@@ -32,6 +32,11 @@ static int       g_resize_mx, g_resize_my;   // где была мышь в на
 static int       g_resize_ox, g_resize_oy, g_resize_ow, g_resize_oh;
 static int       g_title_click_win = -1;
 static int       g_kbd_shift = 0, g_kbd_ctrl = 0, g_kbd_alt = 0, g_kbd_e0 = 0;
+static int       g_last_mx = 0, g_last_my = 0;
+
+static inline int win_title_h(const window_t* w) {
+    return (w && (w->flags & WP_FLAG_BORDERLESS)) ? 0 : TITLE_BAR_HEIGHT;
+}
 
 // Событие клиенту оконного протокола (очередь полна — событие теряется, как и в X11/Wayland
 // при зависшем клиенте; композитор из-за клиента не блокируется)
@@ -40,7 +45,7 @@ static void proto_send(window_t* w, const void* msg, uint32_t len) {
 }
 
 static void proto_mouse(window_t* w, int kind, int mx, int my, int buttons) {
-    wp_mouse_t e = { WP_EV_MOUSE, w->id, kind, mx - w->x, my - (w->y + TITLE_BAR_HEIGHT), buttons };
+    wp_mouse_t e = { WP_EV_MOUSE, w->id, kind, mx - w->x, my - (w->y + win_title_h(w)), buttons };
     proto_send(w, &e, sizeof(e));
 }
 
@@ -118,8 +123,9 @@ void window_place_cascade(window_t* w) {
     int nx = 60 + step * 30;
     int ny = 40 + step * 26;
     if (nx + w->w > (int)g_screen_w) nx = (int)g_screen_w - w->w;
-    if (ny + w->h + TITLE_BAR_HEIGHT > (int)g_screen_h - TASKBAR_HEIGHT)
-        ny = (int)g_screen_h - TASKBAR_HEIGHT - TITLE_BAR_HEIGHT - w->h;
+    int th = win_title_h(w);
+    if (ny + w->h + th > (int)g_screen_h - TASKBAR_HEIGHT)
+        ny = (int)g_screen_h - TASKBAR_HEIGHT - th - w->h;
     if (nx < 0) nx = 0;
     if (ny < 0) ny = 0;
     w->x = nx;
@@ -147,7 +153,7 @@ window_t* window_at(int x, int y) {
     for (int zi = g_win_count - 1; zi >= 0; zi--) {
         window_t* w = &g_windows[g_z[zi]];
         if (!w->is_open || w->is_minimized) continue;
-        if (x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + TITLE_BAR_HEIGHT + w->h) return w;
+        if (x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + win_title_h(w) + w->h) return w;
     }
     return 0;
 }
@@ -215,7 +221,7 @@ window_t* window_get_list(int* out_count) {
 // которые умеют менять размер, и только в обычном (не развёрнутом) виде.
 static int window_edge_at(const window_t* w, int mx, int my) {
     if (!w->proto || !(w->flags & WP_FLAG_RESIZABLE) || w->maximized) return 0;
-    int x0 = w->x, y0 = w->y, x1 = w->x + w->w, y1 = w->y + w->h + TITLE_BAR_HEIGHT;
+    int x0 = w->x, y0 = w->y, x1 = w->x + w->w, y1 = w->y + w->h + win_title_h(w);
     if (mx < x0 - WIN_RESIZE_GRIP || mx > x1 + WIN_RESIZE_GRIP ||
         my < y0 - WIN_RESIZE_GRIP || my > y1 + WIN_RESIZE_GRIP) return 0;
     int e = 0;
@@ -249,7 +255,7 @@ int window_hover_dirty(int mx, int my) {
         window_t* w = &list[g_z[layer]];
         if (!w->is_open || w->is_minimized) continue;
         if (window_edge_at(w, mx, my)) return 1;
-        int top = w->y, cy = w->y + TITLE_BAR_HEIGHT;
+        int top = w->y, cy = w->y + win_title_h(w);
         if (mx < w->x || mx >= w->x + w->w || my < top || my >= cy + w->h) continue;
         return (my < cy);                       // шапка — перерисовать, внутри окна — нет
     }
@@ -273,7 +279,7 @@ int window_cursor_at(int mx, int my) {
         if (!w->is_open || w->is_minimized) continue;
         int e = window_edge_at(w, mx, my);
         if (e) return edge_cursor(e);
-        int top = w->y, cy = w->y + TITLE_BAR_HEIGHT;
+        int top = w->y, cy = w->y + win_title_h(w);
         if (mx < w->x || mx >= w->x + w->w || my < top || my >= cy + w->h) continue;
         if (my < cy) return WP_CUR_ARROW;            // шапка — обычная стрелка
         return w->cursor;
@@ -295,6 +301,7 @@ static int win_btn_x(const window_t* w, int i) {
 
 // Какая кнопка под точкой: 0 свернуть, 1 развернуть, 2 закрыть, -1 — мимо
 int window_btn_at(const window_t* w, int mx, int my) {
+    if (w->flags & WP_FLAG_BORDERLESS) return -1;
     if (my < w->y + 3 || my >= w->y + TITLE_BAR_HEIGHT - 3) return -1;
     int n = win_btn_count(w);
     for (int i = 0; i < n; i++) {
@@ -416,7 +423,13 @@ void window_render_all(int mouse_x, int mouse_y) {
         window_t* w = &g_windows[g_z[zi]];
         if (!w->is_open || w->is_minimized) continue;
 
-        int full_h = w->h + TITLE_BAR_HEIGHT;
+        int th = win_title_h(w);
+        if (w->flags & WP_FLAG_BORDERLESS) {
+            if (w->pid > 0 && w->surf)
+                gfx_blit_argb(w->x, w->y, w->w, w->h, w->surf + w->surf_off);
+            continue;
+        }
+        int full_h = w->h + th;
         // Развёрнутое окно занимает весь экран, и скругления ему только мешают —
         // как в любой среде, в этом режиме углы прямые
         int rad = w->maximized ? 0 : WIN_CORNER_R;
@@ -482,6 +495,7 @@ int window_blit_committed(int* y0, int* y1) {
             window_t* w = &g_windows[g_z[zi]];
             if (!w->proto || !w->committed || !w->surf) continue;
             if (!w->is_open || w->is_minimized) continue;
+            if (w->flags & WP_FLAG_BORDERLESS) return 0; // ARGB-окна с тенью перекомпозитируются целиком
             int cx = w->x, cy = w->y + TITLE_BAR_HEIGHT;
             if (pass == 0) {
                 if (cy + w->h > (int)g_screen_h - TASKBAR_HEIGHT) return 0;
@@ -490,7 +504,7 @@ int window_blit_committed(int* y0, int* y1) {
                     const window_t* o = &g_windows[g_z[zj]];
                     if (!o->is_open || o->is_minimized) continue;
                     int ox = o->x - 1, oy = o->y - 1;
-                    int ow = o->w + 2, oh = o->h + TITLE_BAR_HEIGHT + 2;
+                    int ow = o->w + 2, oh = o->h + win_title_h(o) + 2;
                     if (ox < cx + w->w && cx < ox + ow && oy < cy + w->h && cy < oy + oh) return 0;
                 }
                 continue;
@@ -512,7 +526,7 @@ int window_blit_committed(int* y0, int* y1) {
 void window_draw_resize_hint(void) {
     if (!g_resize_win) return;
     int x = g_resize_x, y = g_resize_y;
-    int w = g_resize_w, h = g_resize_h + TITLE_BAR_HEIGHT;
+    int w = g_resize_w, h = g_resize_h + win_title_h(g_resize_win);
     gfx_draw_rect(x, y, w, 1, COLOR_ACCENT_BLUE);
     gfx_draw_rect(x, y + h - 1, w, 1, COLOR_ACCENT_BLUE);
     gfx_draw_rect(x, y, 1, h, COLOR_ACCENT_BLUE);
@@ -546,7 +560,7 @@ void window_toggle_max(window_t* w) {
         w->rest_x = w->x; w->rest_y = w->y; w->rest_w = w->w; w->rest_h = w->h;
         nx = 0; ny = 0;
         nw = (int)g_screen_w;
-        nh = (int)g_screen_h - TASKBAR_HEIGHT - TITLE_BAR_HEIGHT;
+        nh = (int)g_screen_h - TASKBAR_HEIGHT - win_title_h(w);
     }
     w->want_w = nw; w->want_h = nh;
     w->want_x = nx; w->want_y = ny;
@@ -622,6 +636,15 @@ void window_apply_resize(window_t* w, int shm_id, int nw, int nh) {
     }
 }
 
+void window_begin_move(window_t* w) {
+    if (!w || !w->is_open || w->maximized) return;
+    window_activate(w);
+    g_dragging_win = w;
+    g_drag_off_x = g_last_mx - w->x;
+    g_drag_off_y = g_last_my - w->y;
+    g_press_win = 0;
+}
+
 // ---------------------------------------------------------------------------
 // Мышь: перетаскивание, закрытие, клики, пересылка событий внешним окнам
 // ---------------------------------------------------------------------------
@@ -631,6 +654,8 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
     // 0. Кнопка зажата над внешним окном и мышь двигается — клиенту нужен drag (ползунки)
     static int s_last_mx = -1, s_last_my = -1;
     int moved = (mx != s_last_mx || my != s_last_my);
+    g_last_mx = mx;
+    g_last_my = my;
     if (g_press_win && left_pressed && moved) {
         proto_mouse(g_press_win, WP_MOUSE_MOVE, mx, my, 1);
     }
@@ -638,7 +663,7 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
     // Наведение без кнопки: окнам протокола — для подсветки кнопок под курсором
     if (!left_pressed && moved && !g_dragging_win) {
         window_t* under = window_at(mx, my);
-        if (under && (!under->proto || my < under->y + TITLE_BAR_HEIGHT)) under = 0;   // встроенное окно / шапка
+        if (under && (!under->proto || my < under->y + win_title_h(under))) under = 0;   // встроенное окно / шапка
         if (g_hover_win && g_hover_win != under) proto_mouse(g_hover_win, WP_MOUSE_LEAVE, mx, my, 0);
         if (under) proto_mouse(under, WP_MOUSE_MOVE, mx, my, 0);
         g_hover_win = under;
@@ -738,9 +763,10 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
                 return 1;
             }
 
-            // Захват за шапку заголовка (развёрнутое окно не таскаем)
-            if (mx >= w->x && mx <= w->x + w->w &&
-                my >= w->y && my <= w->y + TITLE_BAR_HEIGHT) {
+            // Захват за шапку заголовка (развёрнутое окно не таскаем; у borderless шапки нет)
+            int th = win_title_h(w);
+            if (th > 0 && mx >= w->x && mx <= w->x + w->w &&
+                my >= w->y && my <= w->y + th) {
                 window_activate(w);          // активное окно + наверх по слоям
 
                 // Двойной щелчок по шапке разворачивает окно, как в любой среде
@@ -763,11 +789,11 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
 
             // Клик внутри тела окна
             if (mx >= w->x && mx <= w->x + w->w &&
-                my >= w->y + TITLE_BAR_HEIGHT && my <= w->y + TITLE_BAR_HEIGHT + w->h) {
+                my >= w->y + th && my <= w->y + th + w->h) {
                 window_activate(w);
 
                 if (w->on_click) {
-                    w->on_click(w, mx - w->x, my - (w->y + TITLE_BAR_HEIGHT));
+                    w->on_click(w, mx - w->x, my - (w->y + th));
                 } else if (w->proto) {
                     proto_mouse(w, WP_MOUSE_DOWN, mx, my, 1);
                     g_press_win = w;
@@ -785,7 +811,7 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
 // а экрану инвентаря overCraft нужен курсор рабочего стола и обе кнопки
 void window_post_buttons(int mx, int my, int buttons) {
     window_t* w = window_at(mx, my);
-    if (!w || !w->proto || my < w->y + TITLE_BAR_HEIGHT) return;
+    if (!w || !w->proto || my < w->y + win_title_h(w)) return;
     proto_mouse(w, WP_MOUSE_BTN, mx, my, buttons);
 }
 
@@ -794,9 +820,10 @@ void window_post_scroll(int mx, int my, int clicks) {
     for (int zi = g_win_count - 1; zi >= 0; zi--) {
         window_t* w = &g_windows[g_z[zi]];
         if (!w->is_open || w->is_minimized) continue;
-        if (mx >= w->x && mx < w->x + w->w && my >= w->y && my < w->y + TITLE_BAR_HEIGHT + w->h) {
+        int th = win_title_h(w);
+        if (mx >= w->x && mx < w->x + w->w && my >= w->y && my < w->y + th + w->h) {
             if (w->proto) {
-                wp_scroll_t e = { WP_EV_SCROLL, w->id, mx - w->x, my - (w->y + TITLE_BAR_HEIGHT), clicks };
+                wp_scroll_t e = { WP_EV_SCROLL, w->id, mx - w->x, my - (w->y + th), clicks };
                 proto_send(w, &e, sizeof(e));
             }
             return;

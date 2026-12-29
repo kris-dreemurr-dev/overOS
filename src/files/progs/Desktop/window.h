@@ -64,6 +64,7 @@ void      window_grab_release(void);
 void      window_grab_feed(int* cx, int* cy);   // смещения захватившему окну, курсор — в его центр   // развёрнутое окно закрывает обои целиком   // быстрый кадр: только клиентские области
 void      window_screen_changed(void);       // экран сменил размер — переложить окна
 void      window_toggle_max(window_t* w);     // развернуть/вернуть окно
+void      window_begin_move(window_t* w);     // начать перетаскивание окна (WP_BEGIN_MOVE / CSD)
 void      window_request_close(window_t* w);  // попросить клиента закрыться ([X], меню панели)
 void      window_draw_resize_hint(void);     // контур окна, пока тянут за край
 int       window_btn_at(const window_t* w, int mx, int my);   // кнопка шапки под точкой

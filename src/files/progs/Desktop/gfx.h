@@ -48,6 +48,7 @@ void gfx_darken(int rx, int ry, int rw, int rh, int num);
 void gfx_fill_circle(int cx, int cy, int rad, uint32_t color);
 void gfx_round_rect(int x, int y, int w, int h, int r, int corners, uint32_t color);
 void gfx_blit_round(int x, int y, int w, int h, const uint32_t* src, int r, int corners);
+void gfx_blit_argb(int x, int y, int w, int h, const uint32_t* src);
 // Скруглённый прямоугольник со сглаженными краями и мягкая тень под ним
 void gfx_round_rect_aa(int x, int y, int w, int h, int r, uint32_t color);
 void gfx_shadow_round(int x, int y, int w, int h, int r, int spread, int alpha0);

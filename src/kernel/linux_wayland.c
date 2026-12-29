@@ -72,6 +72,7 @@ typedef struct {
     uint32_t frame_cb_id;
     uint32_t serial;
     int      configured;
+    int      csd;               // 1 = клиентские декорации (Qt6/GTK3/Telegram): без системной шапки
     int      pointer_inside;
     int      kbd_focused;
     int32_t  last_buttons;
@@ -278,7 +279,7 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
         cr.shm_id = b->shm_id;
         cr.w      = eff_w;
         cr.h      = b->h;
-        cr.flags  = WP_FLAG_RESIZABLE;
+        cr.flags  = WP_FLAG_RESIZABLE | (c->csd ? WP_FLAG_BORDERLESS : 0);
         const char* t = c->title[0] ? c->title : "Wayland ELF";
         for (int i = 0; t[i] && i < 63; i++) cr.title[i] = t[i];
         const char* app = "elf-wayland";
@@ -377,6 +378,8 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             } else if (name == GNAME_OUTPUT) {
                 c->output_id = new_id;
                 emit_output_info(c, new_id);
+            } else if (name == GNAME_DATA_DEV_MGR) {
+                c->csd = 1; // тулкиты с буфером обмена (Qt6/GTK3/Telegram) рисуют свою шапку (CSD)
             }
         }
         return;
@@ -467,6 +470,8 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             c->toplevel_id = w[0];
             wl_ser_puts("[wl] get_toplevel tl="); wl_ser_u32(w[0]); wl_ser_puts("\n");
             emit_xdg_configure(c);
+        } else if (op == 3 && pay_len >= 16) { // set_window_geometry(x, y, w, h) -> CSD
+            c->csd = 1;
         }
         return;
     }
@@ -489,6 +494,13 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
                     ipc_send(me, c->desktop_pid, &mt, sizeof(mt));
                 }
             }
+        } else if (op == 5 && c->win_id >= 0 && c->desktop_pid > 0) { // move(seat, serial)
+            wp_simple_t mv = { WP_BEGIN_MOVE, c->win_id };
+            ipc_send(me, c->desktop_pid, &mv, sizeof(mv));
+        } else if ((op == 9 || op == 10 || op == 13) && c->win_id >= 0 && c->desktop_pid > 0) {
+            int st = (op == 9) ? WP_STATE_MAXIMIZE : (op == 10 ? WP_STATE_UNMAXIMIZE : WP_STATE_MINIMIZE);
+            wp_state_t ms = { WP_SET_STATE, c->win_id, st };
+            ipc_send(me, c->desktop_pid, &ms, sizeof(ms));
         }
         return;
     }
@@ -516,6 +528,15 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
 
         if (type == WP_EV_CLOSE && c->toplevel_id) {
             emit_event_hdr(c, c->toplevel_id, 1, 8); // xdg_toplevel.close
+        } else if (type == WP_EV_RESIZE && m.len >= sizeof(wp_resize_t) && c->toplevel_id && c->xdg_surf_id) {
+            const wp_resize_t* ev = (const wp_resize_t*)m.data;
+            emit_event_hdr(c, c->toplevel_id, 0, 24); // xdg_toplevel.configure(w, h, [ACTIVATED])
+            out_push_u32(c, (uint32_t)ev->w);
+            out_push_u32(c, (uint32_t)ev->h);
+            out_push_u32(c, 4);
+            out_push_u32(c, 4); // XDG_TOPLEVEL_STATE_ACTIVATED
+            emit_event_hdr(c, c->xdg_surf_id, 0, 12); // xdg_surface.configure(serial)
+            out_push_u32(c, ++c->serial);
         } else if (type == WP_FRAME_DONE && c->frame_cb_id) {
             uint32_t cb = c->frame_cb_id;
             c->frame_cb_id = 0;

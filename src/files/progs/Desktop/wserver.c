@@ -232,6 +232,26 @@ int wserver_poll(uint32_t wait_ms) {
                         changed = 1;
                     }
                     break;
+                case WP_BEGIN_MOVE:
+                    if (m.len >= sizeof(wp_simple_t) && (w = find_proto(s->win, m.sender_pid))) {
+                        window_begin_move(w);
+                        changed = 1;
+                    }
+                    break;
+                case WP_SET_STATE:
+                    if (m.len >= sizeof(wp_state_t) && (w = find_proto(s->win, m.sender_pid))) {
+                        int st = ((const wp_state_t*)m.data)->state;
+                        if (st == WP_STATE_MINIMIZE) {
+                            w->is_minimized = 1;
+                            w->is_active = 0;
+                        } else if (st == WP_STATE_MAXIMIZE && !w->maximized) {
+                            window_toggle_max(w);
+                        } else if (st == WP_STATE_UNMAXIMIZE && w->maximized) {
+                            window_toggle_max(w);
+                        }
+                        changed = 1;
+                    }
+                    break;
                 default:
                     break;
             }
