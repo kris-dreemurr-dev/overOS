@@ -20,6 +20,7 @@
 #include "../fs/fs.h"
 #include "../memory/pmm.h"
 #include "../memory/vmm.h"
+#include "../drivers/igpu.h"
 
 extern uint32_t timer_ticks;
 extern void sched_sleep_ms(uint32_t ms);
@@ -244,6 +245,7 @@ enum {
     LFD_UDP     = 8,
     LFD_TIMERFD = 9,
     LFD_INOTIFY = 10,
+    LFD_DRM     = 11,
 };
 
 typedef struct {
@@ -888,11 +890,80 @@ static int64_t lsys_open_path(task_t* me, const char* path, uint32_t flags) {
         if (!s) return -L_EMFILE;
         return s->fd;
     }
+    // Stage 3B: Linux DRM/GEM мост поверх встроенного драйвера Intel iGPU (src/drivers/igpu.c)
+    if (me && (str_eq(path, "/dev/dri/renderD128") || str_eq(path, "/dev/dri/card0"))) {
+        if (!igpu_available()) return -L_ENOENT;
+        linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_DRM);
+        if (!s) return -L_EMFILE;
+        return s->fd;
+    }
     // Преобразуем Linux-флаги в флаги VFS
     uint32_t vflags = flags & 3;
     if (flags & 0x40) vflags |= O_CREAT;
     int fd = vfs_sys_open(path, vflags);
     return fd < 0 ? -L_ENOENT : fd;
+}
+
+// Stage 3B: DRM/GEM ioctl диспетчер поверх src/drivers/igpu.c
+static int64_t lsys_drm_ioctl(task_t* me, uint64_t req, uint64_t arg) {
+    if (!me || !igpu_available()) return -L_EINVAL;
+    uint32_t nr = (uint32_t)(req & 0xFFU);
+    if (nr == 0x00) { // DRM_IOCTL_VERSION
+        if (!arg || !vmm_user_range_ok(arg, 64)) return -L_EFAULT;
+        uint8_t* v = (uint8_t*)arg;
+        *(int32_t*)(v + 0) = 1; // major
+        *(int32_t*)(v + 4) = 6; // minor
+        *(int32_t*)(v + 8) = 0; // patchlevel
+        const char* name = "i915";
+        const char* date = "20261230";
+        const char* desc = "overOS Intel iGPU DRM/GEM";
+        uint64_t nlen = *(uint64_t*)(v + 16), nptr = *(uint64_t*)(v + 24);
+        uint64_t dlen = *(uint64_t*)(v + 32), dptr = *(uint64_t*)(v + 40);
+        uint64_t slen = *(uint64_t*)(v + 48), sptr = *(uint64_t*)(v + 56);
+        *(uint64_t*)(v + 16) = 4;
+        *(uint64_t*)(v + 32) = 8;
+        *(uint64_t*)(v + 48) = 25;
+        if (nptr && nlen && vmm_user_range_ok(nptr, nlen)) copy_cstr((char*)nptr, name, nlen);
+        if (dptr && dlen && vmm_user_range_ok(dptr, dlen)) copy_cstr((char*)dptr, date, dlen);
+        if (sptr && slen && vmm_user_range_ok(sptr, slen)) copy_cstr((char*)sptr, desc, slen);
+        return 0;
+    }
+    if (nr == 0x0C) { // DRM_IOCTL_GET_CAP
+        if (!arg || !vmm_user_range_ok(arg, 16)) return -L_EFAULT;
+        uint64_t* cap = (uint64_t*)arg;
+        if (cap[0] == 1) cap[1] = 1;      // DRM_CAP_DUMB_BUFFER
+        else if (cap[0] == 6) cap[1] = 1; // DRM_CAP_TIMESTAMP_MONOTONIC
+        else cap[1] = 0;
+        return 0;
+    }
+    if (nr == 0x09) { // DRM_IOCTL_GEM_CLOSE
+        if (!arg || !vmm_user_range_ok(arg, 8)) return -L_EFAULT;
+        uint32_t handle = *(const uint32_t*)arg;
+        return igpu_bo_destroy(handle, task_tgid(me), me->cr3) >= 0 ? 0 : -L_EINVAL;
+    }
+    if (nr == 0x46) { // DRM_IOCTL_I915_GETPARAM
+        if (!arg || !vmm_user_range_ok(arg, 16)) return -L_EFAULT;
+        int32_t param = *(const int32_t*)arg;
+        uint64_t vptr = *(const uint64_t*)(arg + 8);
+        if (!vptr || !vmm_user_range_ok(vptr, 4)) return -L_EFAULT;
+        int32_t val = 0;
+        if (param == 4) val = 0x0416;      // I915_PARAM_CHIPSET_ID (Intel Haswell Mobile GT2)
+        else if (param == 5) val = 1;      // HAS_GEM
+        else if (param == 11) val = 1;     // HAS_BLT
+        *(int32_t*)vptr = val;
+        return 0;
+    }
+    if (nr == 0x5B) { // DRM_IOCTL_I915_GEM_CREATE
+        if (!arg || !vmm_user_range_ok(arg, 16)) return -L_EFAULT;
+        uint64_t sz = *(const uint64_t*)arg;
+        igpu_bo_t bo;
+        bo.size = sz; bo.va = 0; bo.handle = 0; bo.pad = 0;
+        if (igpu_bo_create(&bo, task_tgid(me), me->cr3) != 0) return -L_ENOMEM;
+        *(uint64_t*)(arg + 0) = bo.size;
+        *(uint32_t*)(arg + 8) = bo.handle;
+        return 0;
+    }
+    return -L_EINVAL;
 }
 
 static int64_t lsys_brk(task_t* me, uint64_t new_brk) {
@@ -931,7 +1002,16 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
     // 1. Отображение memfd -> shm_map()
     if (!is_anon && fd >= LINUX_FD_BASE) {
         linux_fd_t* s = lfd_find(task_tgid(me), (int)fd);
-        if (!s || s->kind != LFD_MEMFD || s->shm_id < 0) return -L_EBADF;
+        if (!s || s->kind != LFD_MEMFD) return -L_EBADF;
+        if (s->shm_id < 0) {
+            uint64_t want = (off + len > s->size) ? (off + len) : s->size;
+            if (want == 0) want = 4096;
+            if (want > SHM_MAX_SIZE) want = SHM_MAX_SIZE;
+            int id = shm_create(me, want);
+            if (id < 0) return -L_ENOMEM;
+            s->shm_id = id;
+            s->size   = want;
+        }
         uint64_t va = shm_map(me, s->shm_id);
         if (!va) return -L_ENOMEM;
         return (int64_t)(va + off);
@@ -1356,8 +1436,23 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             return 0;
         }
 
-        case 16: // ioctl
+        case 16: { // ioctl
+            if ((int)a1 >= LINUX_FD_BASE) {
+                linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
+                if (s && s->kind == LFD_DRM) return lsys_drm_ioctl(me, a2, a3);
+                return -L_EINVAL;
+            }
             return vfs_sys_ioctl((int)a1, a2, a3);
+        }
+
+        case 309: { // getcpu(cpu, node, tcache)
+            if (a1 && vmm_user_range_ok(a1, 4)) *(uint32_t*)a1 = smp_on_ap() ? 1U : 0U;
+            if (a2 && vmm_user_range_ok(a2, 4)) *(uint32_t*)a2 = 0U;
+            return 0;
+        }
+
+        case 324: // membarrier(cmd, flags, cpu_id)
+            return (a1 == 0) ? 0x1F : 0;
 
         case 17: { // pread64(fd, buf, count, offset) — используется ld.so для чтения заголовков .so
             int fd = (int)a1;
@@ -1804,7 +1899,15 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 77: { // ftruncate(fd, length)
             linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
             if (!s || s->kind != LFD_MEMFD) return -L_EBADF;
-            if (a2 == 0 || a2 > SHM_MAX_SIZE) return -L_EINVAL;
+            if (a2 == 0) {
+                s->size = 0;
+                return 0;
+            }
+            if (a2 > SHM_MAX_SIZE) return -L_EINVAL;
+            if (s->shm_id >= 0 && a2 <= s->size) {
+                s->size = a2;
+                return 0;
+            }
             if (s->shm_id >= 0) shm_destroy(me, s->shm_id);
             int id = shm_create(me, a2);
             if (id < 0) return -L_ENOMEM;

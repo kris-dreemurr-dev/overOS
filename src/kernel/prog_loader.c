@@ -480,6 +480,10 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
         const char* k_envs[] = {
             "XDG_RUNTIME_DIR=/run/user/0",
             "WAYLAND_DISPLAY=wayland-0",
+            "EGL_PLATFORM=wayland",
+            "GALLIUM_DRIVER=llvmpipe",
+            "LIBGL_ALWAYS_SOFTWARE=1",
+            "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
             "QT_QPA_PLATFORM=wayland",
             "QT_QPA_PLATFORMTHEME=generic",
             "QT_QUICK_BACKEND=software",
