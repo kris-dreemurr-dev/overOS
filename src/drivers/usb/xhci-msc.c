@@ -19,11 +19,13 @@
 
 extern void sleep_ms(uint32_t ms);
 
-// Общий буфер обмена: CBW/CSW в начале, данные с 64-го байта. Один на все
-// накопители -- обмен всё равно идёт по одному за раз (usb_lock).
+// Отдельный буфер для CBW/CSW (1 страница) и 64-КБ выровненный буфер данных (64 КБ = 128 секторов):
+// по спецификации Intel xHCI §4.11.2.1 один Normal TRB <= 64 КБ и НЕ может пересекать 64-КБ границу!
+static uint8_t* s_cbw_buf = 0;
+static uint64_t s_cbw_phys = 0;
 static uint8_t* s_io_buf = 0;
 static uint64_t s_io_phys = 0;
-#define IO_PAGES 33
+#define IO_CHUNK_BYTES 65536U
 
 // ------------------------------------------------ bulk-точки и SCSI (BOT)
 // Нулевая точка умеет только управляющие запросы. Чтобы читать сектора, надо
@@ -252,11 +254,17 @@ static xhci_dev_t* msc_dev(int h) {
 }
 
 static int io_buf(void) {
-    // Буфер под обмен берём один раз на всю жизнь системы: файловая система
-    // читает секторами постоянно, и выпрашивать у PMM по две страницы на каждое
-    // чтение -- и дорого, и лишний повод для отказа в неудачный момент.
-    if (!s_io_buf) s_io_buf = (uint8_t*)xhci_dma_alloc(IO_PAGES, &s_io_phys);
-    return s_io_buf ? 0 : -1;
+    if (!s_cbw_buf) s_cbw_buf = (uint8_t*)xhci_dma_alloc(1, &s_cbw_phys);
+    if (!s_io_buf) {
+        uint64_t raw_phys = 0;
+        uint8_t* raw = (uint8_t*)xhci_dma_alloc(32, &raw_phys); // 128 КБ -> внутри гарантированно есть 64-КБ выровненный блок
+        if (raw) {
+            uint64_t aligned = (raw_phys + 0xFFFFULL) & ~0xFFFFULL;
+            s_io_phys = aligned;
+            s_io_buf  = raw + (aligned - raw_phys);
+        }
+    }
+    return (s_cbw_buf && s_io_buf) ? 0 : -1;
 }
 
 // Первые несколько отказов печатаем всегда: без них на чужом железе видно
@@ -287,7 +295,7 @@ static int msc_read(int h, uint32_t lba, uint32_t count, void* out) {
 
     uint8_t  cdb[16];
     uint8_t* dst = (uint8_t*)out;
-    uint32_t per = (IO_PAGES * 4096 - 64) / d->block_size;     // сколько секторов за раз
+    uint32_t per = IO_CHUNK_BYTES / d->block_size;     // ровно 128 секторов (64 КБ) за 1 TRB
     if (!per) per = 1;
     int ret = 0;
     while (count) {
@@ -295,14 +303,14 @@ static int msc_read(int h, uint32_t lba, uint32_t count, void* out) {
         rw_cdb(cdb, SCSI_READ10, lba, n);
         int rc = 0;
         for (int attempt = 0; attempt < 3; attempt++) {
-            rc = xhci_scsi(d, cdb, 10, s_io_phys + 64, n * d->block_size, 1, s_io_buf, s_io_phys);
+            rc = xhci_scsi(d, cdb, 10, s_io_phys, n * d->block_size, 1, s_cbw_buf, s_cbw_phys);
             if (rc == 0) break;
             if (!xhci_dev_present(d)) { xhci_dev_gone(d); ret = -3; break; }
             xhci_bot_reset(d);
         }
         if (ret != 0) break;
         if (rc != 0) { complain("[xHCI] read failed at LBA ", lba, n, rc); ret = -2; break; }
-        for (uint32_t i = 0; i < n * d->block_size; i++) dst[i] = s_io_buf[64 + i];
+        for (uint32_t i = 0; i < n * d->block_size; i++) dst[i] = s_io_buf[i];
         dst += n * d->block_size;
         lba += n;
         count -= n;
@@ -321,22 +329,20 @@ static int msc_write(int h, uint32_t lba, uint32_t count, const void* in) {
 
     uint8_t  cdb[16];
     const uint8_t* src = (const uint8_t*)in;
-    uint32_t per = (IO_PAGES * 4096 - 64) / d->block_size;
+    uint32_t per = IO_CHUNK_BYTES / d->block_size;
     if (!per) per = 1;
     int ret = 0;
     while (count) {
         uint32_t n = count > per ? per : count;
         uint32_t bytes = n * d->block_size;
-        for (uint32_t i = 0; i < bytes; i++) s_io_buf[64 + i] = src[i];
+        for (uint32_t i = 0; i < bytes; i++) s_io_buf[i] = src[i];
         rw_cdb(cdb, SCSI_WRITE10, lba, n);
         int rc = 0;
         for (int attempt = 0; attempt < 3; attempt++) {
-            rc = xhci_scsi(d, cdb, 10, s_io_phys + 64, bytes, 0, s_io_buf, s_io_phys);
+            rc = xhci_scsi(d, cdb, 10, s_io_phys, bytes, 0, s_cbw_buf, s_cbw_phys);
             if (rc == 0) break;
             if (!xhci_dev_present(d)) { xhci_dev_gone(d); ret = -3; break; }
             xhci_bot_reset(d);
-            // Восстанавливаем данные в буфере после сброса (на случай, если CSW перезаписал заголовок)
-            for (uint32_t i = 0; i < bytes; i++) s_io_buf[64 + i] = src[i];
         }
         if (ret != 0) break;
         if (rc != 0) { complain("[xHCI] write failed at LBA ", lba, n, rc); ret = -2; break; }
