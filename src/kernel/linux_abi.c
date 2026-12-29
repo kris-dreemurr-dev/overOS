@@ -553,6 +553,21 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
         }
         return -L_EINVAL;
     }
+    if ((fd == 1 || fd == 2) && me && me->tty_id == 0 && ipc_lookup("desktop") > 0) {
+        // Приложение запущено из Desktop: перенаправляем stdout/stderr в /tmp/app.log,
+        // чтобы не затирать экран рабочего стола сырыми консольными строками.
+        static uint8_t s_log_buf[32768];
+        static uint32_t s_log_len = 0;
+        const uint8_t* src = (const uint8_t*)buf;
+        uint32_t add = (count > 2048) ? 2048 : (uint32_t)count;
+        if (s_log_len + add > sizeof(s_log_buf)) s_log_len = 0;
+        for (uint32_t i = 0; i < add; i++) s_log_buf[s_log_len++] = src[i];
+        fs_lock();
+        if (!fs_dir_exists("/tmp")) fs_make_folder("/tmp");
+        fs_write_file("/tmp/app.log", s_log_buf, s_log_len);
+        fs_unlock();
+        return (int64_t)count;
+    }
     int64_t r = vfs_sys_write(fd, buf, count);
     if ((fd == 1 || fd == 2) && r > 0) flush_dirty();
     return r < 0 ? -L_EBADF : r;
@@ -890,10 +905,10 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return total;
         }
 
-        case 21: { // access(pathname, mode)
+        case 21: { // access(pathname, mode) — проверяем и файлы, и каталоги (для xkbcommon на ext2!)
             if (!vmm_user_str_ok(a1, 256)) return -L_EFAULT;
             fs_lock();
-            int ex = fs_file_exists((const char*)a1);
+            int ex = fs_dir_exists((const char*)a1) || fs_file_exists((const char*)a1);
             fs_unlock();
             return ex ? 0 : -L_ENOENT;
         }

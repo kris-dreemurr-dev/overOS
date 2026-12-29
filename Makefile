@@ -484,7 +484,7 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	                 $(BUILD_DIR)/live_stage/desprogs/overCraft $(BUILD_DIR)/live_stage/autostart \
 	                 $(BUILD_DIR)/live_stage/cmd/bin $(BUILD_DIR)/live_stage/lib64 $(BUILD_DIR)/live_stage/usr/lib \
 	                 $(BUILD_DIR)/live_stage/programs/DOOM $(BUILD_DIR)/live_stage/programs/Quake \
-	                 $(BUILD_DIR)/live_stage/configs $(BUILD_DIR)/live_stage/home $(BUILD_DIR)/live_stage/root $(BUILD_DIR)/live_stage/media; \
+	                 $(BUILD_DIR)/live_stage/configs $(BUILD_DIR)/live_stage/home $(BUILD_DIR)/live_stage/root $(BUILD_DIR)/live_stage/media $(BUILD_DIR)/live_stage/tmp; \
 	        cp -f $(BUILD_DIR)/etc/* $(BUILD_DIR)/live_stage/etc/ 2>/dev/null || true; \
 	        printf "0\n" > $(BUILD_DIR)/live_stage/etc/oobe; \
 	        cp -f $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/live_stage/sys/KERNEL.BIN; \

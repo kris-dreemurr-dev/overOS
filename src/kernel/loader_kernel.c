@@ -396,14 +396,19 @@ void kernel_system_bootstrap(void) {
 
     // --- 7. Файловая система ------------------------------------------------
     log_start("Mounting Root File System...");
-    g_boot.fs = fat32_is_mounted();
-    if (!g_boot.fs) g_boot.fs = (fs_mount(0) != 0) && fat32_is_mounted();
+    extern int mount_root_disk(void);
+    extern int mount_vol_fs(int vol);
+    g_boot.fs = (mount_root_disk() >= 0) || fat32_is_mounted();
+    if (!g_boot.fs) {
+        fs_mount(0);
+        g_boot.fs = (mount_root_disk() >= 0) || fat32_is_mounted();
+    }
     sb_clear(&d);
     if (g_boot.fs) {
-        // Именно размер тома, а не занятое место: занятое считается обходом
-        // всей таблицы FAT, то есть сотнями чтений с флешки -- на загрузке это
-        // несколько секунд впустую.
-        sb_str(&d, "FAT32, "); sb_num(&d, (int)fat32_total_mb()); sb_str(&d, " MiB.");
+        int fst = mount_vol_fs(0);
+        if (fst == 5 /* FS_EXT2 */)       sb_str(&d, "ext2 (root mounted).");
+        else if (fst == 6 /* FS_BTRFS */) sb_str(&d, "btrfs (root mounted).");
+        else { sb_str(&d, "FAT32, "); sb_num(&d, (int)fat32_total_mb()); sb_str(&d, " MiB."); }
     } else {
         sb_str(&d, "(root volume not found)");
         g_boot.failed = 1;
