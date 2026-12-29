@@ -45,15 +45,6 @@ stage2_start:
     mov ax, 0x0003
     int 0x10
 
-    mov si, msg_banner
-    call print
-    mov cx, 0x0004
-    mov dx, 0x0000
-    call sleep_real
-
-    mov si, msg_init_sys
-    call print
-
     ; Карта памяти от BIOS — до всего остального: INT 15h работает только в
     ; реальном режиме, а знать реальный объём ОЗУ ядру надо обязательно.
     call detect_memory
@@ -62,17 +53,9 @@ stage2_start:
     call enable_a20
     call enter_unreal
 
-    ; Загрузка ядра ИЗ ФАЙЛА /sys/kernel.bin -> 0x100000 (boot_fat32.asm)
-    mov si, msg_fat_load
-    call print
-    call fat_load_kernel
-    call fat_load_config            ; /sys/display.cfg -> 0x6800 (нет файла — пустая строка)
-
-    mov si, msg_ok
-    call print
-    mov cx, 0x0003
-    mov dx, 0x0000
-    call sleep_real
+    ; Тихая загрузка /sys/kernel.bin -> 0x100000 (FAT32 / ext2 / btrfs)
+    ; Вывод на экран — только при ошибке или отсутствии kernel.bin!
+    call fs_load_kernel
 
     ; Меню VBE и установка видеорежима (vbe_menu.c). Возврат через 32-битный RET (retl):
     ; "call dword" кладёт в стек 4 байта адреса возврата. Остановка при ошибке — внутри.
@@ -182,10 +165,6 @@ gdt_desc:
 
 ; --- Данные ---
 boot_drive:      db 0x80
-
-msg_banner:      db "[ overOS Stage 2 Initializing ]", 13, 10, 0
-msg_init_sys:    db "[ asm ] Preparing system & loading kernel...", 13, 10, 0
-msg_ok:          db " [ OK ]", 13, 10, 0
 
 ; asm-часть занимает 0x1000-0x1FFF. Если не влезет — NASM остановит сборку ("TIMES value is negative").
 times 0x1000 - ($ - $$) db 0

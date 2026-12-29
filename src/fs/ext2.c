@@ -870,10 +870,13 @@ int ext2_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char*
         for (uint32_t i = 0; i < used_inos; i++) s_bm_buf[i >> 3] |= (uint8_t)(1U << (i & 7));
         blk_write(disk, part_lba + ibm * spb, spb, s_bm_buf);
 
-        // Обнуляем таблицу inode
-        e2_zero(s_blk_buf, blk_sz);
-        for (uint32_t i = 0; i < it_blks; i++) {
-            blk_write(disk, part_lba + (itb + i) * spb, spb, s_blk_buf);
+        // Обнуляем таблицу inode крупными чанками по 8 блоков (32 КБ) — в 8 раз меньше USB-транзакций
+        static uint8_t zero32k[32768] __attribute__((aligned(64)));
+        for (uint32_t i = 0; i < it_blks; ) {
+            uint32_t run = it_blks - i;
+            if (run > 8) run = 8;
+            if (!blk_write(disk, part_lba + (itb + i) * spb, run * spb, zero32k)) return 0;
+            i += run;
         }
 
         uint32_t fblks = (g_blks > used_meta) ? (g_blks - used_meta) : 0;

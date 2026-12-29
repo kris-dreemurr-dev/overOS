@@ -866,5 +866,9 @@ int btrfs_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char
 
     uint32_t sb_cs = crc32c(s_sb_buf + 32, 4096 - 32);
     bt_copy(s_sb_buf, &sb_cs, 4);
+    // Обнуляем первый сектор раздела (снимаем старую сигнатуру FAT32, если была)
+    uint8_t zsec[512] __attribute__((aligned(64)));
+    bt_zero(zsec, 512);
+    if (!blk_write(disk, part_lba, 1, zsec)) return 0;
     return blk_write(disk, part_lba + 128, 8, s_sb_buf);
 }

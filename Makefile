@@ -44,7 +44,7 @@ IMAGE_ASSETS := $(wildcard $(SRC_DIR)/files/icons/*.svg $(SRC_DIR)/files/image/*
 #   ready     — чистая готовая ОС (Europe/Moscow, пользователь admin, пароль 123)
 BOOT_MODE       ?= oobe
 ifeq ($(BOOT_MODE),installer)
-PART_SIZE_MB    ?= 128
+PART_SIZE_MB    ?= 64
 else
 PART_SIZE_MB    ?= 1024
 endif
@@ -458,6 +458,53 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	@truncate -s $(PART_SIZE_MB)M $@
 	@mkfs.vfat -F 32 -s 8 -n "OVER_OS" $@ >/dev/null
 	@if command -v mcopy >/dev/null 2>&1; then \
+	    if [ "$(BOOT_MODE)" = "installer" ]; then \
+	        echo ">>> Режим BOOT_MODE=installer: минимальная Live-RAM среда + архив /install/sysroot.ovr..."; \
+	        mmd -i $@ ::sys ::etc ::install ::root 2>/dev/null || true; \
+	        for f in passwd group shadow perms locale.conf timezone vconsole.conf modules; do \
+	            mcopy -i $@ $(BUILD_DIR)/etc/$$f ::etc/$$f; \
+	        done; \
+	        printf "1\n" > $(BUILD_DIR)/live_oobe.flag; \
+	        mcopy -i $@ $(BUILD_DIR)/live_oobe.flag ::etc/oobe; \
+	        printf "1\n" > $(BUILD_DIR)/live_installer.flag; \
+	        mcopy -i $@ $(BUILD_DIR)/live_installer.flag ::etc/live_installer; \
+	        mcopy -i $@ $(BUILD_DIR)/kernel.bin ::sys/KERNEL.BIN; \
+	        mcopy -i $@ $(BUILD_DIR)/login.prg ::sys/login.prg; \
+	        mcopy -i $@ $(BUILD_DIR)/sh.prg ::sys/sh.prg; \
+	        printf "auto\n" > $(BUILD_DIR)/display.cfg; mcopy -i $@ $(BUILD_DIR)/display.cfg ::sys/display.cfg; \
+	        rm -rf $(BUILD_DIR)/live_stage; \
+	        mkdir -p $(BUILD_DIR)/live_stage/etc $(BUILD_DIR)/live_stage/sys/fonts $(BUILD_DIR)/live_stage/sys/icons \
+	                 $(BUILD_DIR)/live_stage/drivers $(BUILD_DIR)/live_stage/lib $(BUILD_DIR)/live_stage/utils \
+	                 $(BUILD_DIR)/live_stage/desprogs/overCraft $(BUILD_DIR)/live_stage/autostart \
+	                 $(BUILD_DIR)/live_stage/cmd/bin $(BUILD_DIR)/live_stage/lib64 $(BUILD_DIR)/live_stage/usr/lib \
+	                 $(BUILD_DIR)/live_stage/programs/DOOM $(BUILD_DIR)/live_stage/programs/Quake \
+	                 $(BUILD_DIR)/live_stage/configs $(BUILD_DIR)/live_stage/home $(BUILD_DIR)/live_stage/root $(BUILD_DIR)/live_stage/media; \
+	        cp -f $(BUILD_DIR)/etc/* $(BUILD_DIR)/live_stage/etc/ 2>/dev/null || true; \
+	        printf "0\n" > $(BUILD_DIR)/live_stage/etc/oobe; \
+	        cp -f $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/live_stage/sys/KERNEL.BIN; \
+	        cp -f $(BUILD_DIR)/login.prg $(BUILD_DIR)/sh.prg $(BUILD_DIR)/display.cfg $(BUILD_DIR)/live_stage/sys/ 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/files/image/logo.bmp $(SRC_DIR)/files/image/wallpaper.bmp $(BUILD_DIR)/live_stage/sys/ 2>/dev/null || true; \
+	        if [ -f "$(UI_FONT_TTF)" ]; then cp -f $(UI_FONT_TTF) $(BUILD_DIR)/live_stage/sys/fonts/ui.ttf; fi; \
+	        cp -f $(SRC_DIR)/files/icons/*.svg $(BUILD_DIR)/live_stage/sys/icons/ 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/files/image/*.png $(BUILD_DIR)/live_stage/sys/ 2>/dev/null || true; \
+	        cp -f $(NET_DRV_BIN) $(AUDIO_DRV_BIN) $(BUILD_DIR)/live_stage/drivers/ 2>/dev/null || true; \
+	        for lib in $(LIBS); do [ -f "$(BUILD_DIR)/$$lib.ll" ] && cp -f $(BUILD_DIR)/$$lib.ll $(BUILD_DIR)/live_stage/lib/; done; \
+	        for mod in $(INSTALL_MODULES); do [ -f "$(BUILD_DIR)/$$mod.sys" ] && cp -f $(BUILD_DIR)/$$mod.sys $(BUILD_DIR)/live_stage/utils/; done; \
+	        for prg in $(INSTALL_PROGS); do [ -f "$(BUILD_DIR)/$$prg.prg" ] && cp -f $(BUILD_DIR)/$$prg.prg $(BUILD_DIR)/live_stage/programs/; done; \
+	        cp -f $(DESKTOP_PRG) $(BUILD_DIR)/live_stage/autostart/desktop.prg 2>/dev/null || true; \
+	        cp -f $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVERIMAGES_PRG) $(OVPLAYER_PRG) $(OVTASK_PRG) $(OVMARK_PRG) $(OVINFO_PRG) $(OVTERM_PRG) $(OVSET_PRG) $(OVDRV_PRG) $(OVERWEB_PRG) $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/desprogs/overgram.elf 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/cmd/bin/overgram.elf 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/posix_apps/posix_hello.elf $(SRC_DIR)/posix_apps/green_triangle.elf $(BUILD_DIR)/live_stage/cmd/bin/ 2>/dev/null || true; \
+	        cp -f /lib64/ld-linux-x86-64.so.2 $(BUILD_DIR)/live_stage/lib64/ 2>/dev/null || true; \
+	        cp -f /usr/lib/libc.so.6 $(BUILD_DIR)/live_stage/usr/lib/ 2>/dev/null || true; \
+	        cp -f $(DOOM_PRG) $(BUILD_DIR)/live_stage/programs/DOOM/ 2>/dev/null || true; \
+	        cp -f $(QUAKE_PRG) $(BUILD_DIR)/live_stage/programs/Quake/ 2>/dev/null || true; \
+	        cp -f $(OVCRAFT_PRG) $(OVCRAFT_LL) $(BUILD_DIR)/live_stage/desprogs/overCraft/ 2>/dev/null || true; \
+	        printf '{\n  "timezone": 3,\n  "langlayout": 1,\n  "brightness": 100,\n  "wallpaper": "/sys/wallpaper.bmp"\n}\n' > $(BUILD_DIR)/live_stage/configs/desktop.json; \
+	        python3 tools/mk_installer_bundle.py $(BUILD_DIR)/live_stage $(BUILD_DIR)/sysroot.ovr; \
+	        mcopy -i $@ $(BUILD_DIR)/sysroot.ovr ::install/sysroot.ovr; \
+	    else \
 	    mmd -i $@ ::sys 2>/dev/null || true; \
 	    mmd -i $@ ::drivers 2>/dev/null || true; \
 	    mmd -i $@ ::utils 2>/dev/null || true; \
@@ -587,41 +634,6 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	        mcopy -i $@ $(SRC_DIR)/posix_apps/overgram/overgram.elf ::desprogs/overgram.elf; \
 	        mcopy -i $@ $(SRC_DIR)/posix_apps/overgram/overgram.elf ::cmd/bin/overgram.elf; \
 	    fi; \
-	    if [ "$(BOOT_MODE)" = "installer" ]; then \
-	        echo ">>> Режим BOOT_MODE=installer: пакуем полный Live RAM пакет /install/sysroot.ovr..."; \
-	        rm -rf $(BUILD_DIR)/live_stage; \
-	        mkdir -p $(BUILD_DIR)/live_stage/etc $(BUILD_DIR)/live_stage/sys/fonts $(BUILD_DIR)/live_stage/sys/icons \
-	                 $(BUILD_DIR)/live_stage/drivers $(BUILD_DIR)/live_stage/lib $(BUILD_DIR)/live_stage/utils \
-	                 $(BUILD_DIR)/live_stage/desprogs/overCraft $(BUILD_DIR)/live_stage/autostart \
-	                 $(BUILD_DIR)/live_stage/cmd/bin $(BUILD_DIR)/live_stage/lib64 $(BUILD_DIR)/live_stage/usr/lib \
-	                 $(BUILD_DIR)/live_stage/programs/DOOM $(BUILD_DIR)/live_stage/programs/Quake \
-	                 $(BUILD_DIR)/live_stage/configs $(BUILD_DIR)/live_stage/home $(BUILD_DIR)/live_stage/root $(BUILD_DIR)/live_stage/media; \
-	        cp -f $(BUILD_DIR)/etc/* $(BUILD_DIR)/live_stage/etc/ 2>/dev/null || true; \
-	        printf "0\n" > $(BUILD_DIR)/live_stage/etc/oobe; \
-	        cp -f $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/live_stage/sys/KERNEL.BIN; \
-	        cp -f $(BUILD_DIR)/login.prg $(BUILD_DIR)/sh.prg $(BUILD_DIR)/display.cfg $(BUILD_DIR)/live_stage/sys/ 2>/dev/null || true; \
-	        cp -f $(SRC_DIR)/files/image/logo.bmp $(SRC_DIR)/files/image/wallpaper.bmp $(BUILD_DIR)/live_stage/sys/ 2>/dev/null || true; \
-	        cp -f $(UI_FONT_TTF) $(BUILD_DIR)/live_stage/sys/fonts/ 2>/dev/null || true; \
-	        cp -f $(SRC_DIR)/files/icons/*.svg $(BUILD_DIR)/live_stage/sys/icons/ 2>/dev/null || true; \
-	        cp -f $(NET_DRV_BIN) $(AUDIO_DRV_BIN) $(BUILD_DIR)/live_stage/drivers/ 2>/dev/null || true; \
-	        cp -f $(LIB_BINS) $(BUILD_DIR)/live_stage/lib/ 2>/dev/null || true; \
-	        cp -f $(MODULE_BINS) $(BUILD_DIR)/live_stage/utils/ 2>/dev/null || true; \
-	        cp -f $(DESKTOP_PRG) $(BUILD_DIR)/live_stage/autostart/desktop.prg 2>/dev/null || true; \
-	        cp -f $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVERIMAGES_PRG) $(OVPLAYER_PRG) $(OVTASK_PRG) $(OVMARK_PRG) $(OVINFO_PRG) $(OVTERM_PRG) $(OVSET_PRG) $(OVDRV_PRG) $(OVERWEB_PRG) $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
-	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
-	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/cmd/bin/ 2>/dev/null || true; \
-	        cp -f $(SRC_DIR)/posix_apps/posix_hello.elf $(SRC_DIR)/posix_apps/green_triangle.elf $(BUILD_DIR)/live_stage/cmd/bin/ 2>/dev/null || true; \
-	        cp -f /lib64/ld-linux-x86-64.so.2 $(BUILD_DIR)/live_stage/lib64/ 2>/dev/null || true; \
-	        cp -f /usr/lib/libc.so.6 $(BUILD_DIR)/live_stage/usr/lib/ 2>/dev/null || true; \
-	        cp -f $(DOOM_PRG) $(BUILD_DIR)/live_stage/programs/DOOM/ 2>/dev/null || true; \
-	        cp -f $(QUAKE_PRG) $(BUILD_DIR)/live_stage/programs/Quake/ 2>/dev/null || true; \
-	        cp -f $(OVCRAFT_PRG) $(OVCRAFT_LL) $(BUILD_DIR)/live_stage/desprogs/overCraft/ 2>/dev/null || true; \
-	        python3 tools/mk_installer_bundle.py $(BUILD_DIR)/live_stage $(BUILD_DIR)/sysroot.ovr; \
-	        mmd -i $@ ::install 2>/dev/null || true; \
-	        printf "1\n" > $(BUILD_DIR)/live_installer.flag; \
-	        mcopy -i $@ $(BUILD_DIR)/live_installer.flag ::etc/live_installer; \
-	        mcopy -i $@ $(BUILD_DIR)/sysroot.ovr ::install/sysroot.ovr; \
-	    fi; \
 	    if [ -f "$(OVCRAFT_PRG)" ] && [ -f "$(OVCRAFT_LL)" ]; then \
 	        mmd -i $@ ::desprogs/overCraft; \
 	        mcopy -i $@ $(OVCRAFT_PRG) ::desprogs/overCraft/ovcraft.prg; \
@@ -643,6 +655,7 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	    fi; \
 	    printf '{\n  "timezone": 3,\n  "langlayout": 1,\n  "brightness": 100,\n  "wallpaper": "/sys/wallpaper.bmp"\n}\n' > $(BUILD_DIR)/desktop.json; \
 	    mcopy -i $@ $(BUILD_DIR)/desktop.json ::configs/desktop.json; \
+	    fi; \
 	fi
 
 # ------------------------------------------------------------------------------

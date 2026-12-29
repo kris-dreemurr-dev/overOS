@@ -23,7 +23,7 @@ extern void sleep_ms(uint32_t ms);
 // накопители -- обмен всё равно идёт по одному за раз (usb_lock).
 static uint8_t* s_io_buf = 0;
 static uint64_t s_io_phys = 0;
-#define IO_PAGES 2
+#define IO_PAGES 8
 
 // ------------------------------------------------ bulk-точки и SCSI (BOT)
 // Нулевая точка умеет только управляющие запросы. Чтобы читать сектора, надо
@@ -121,6 +121,17 @@ static void xhci_clear_halt(xhci_dev_t* d, int in) {
     xhci_control_nodata(d, 0x02, 1, 0, ep_addr);   // CLEAR_FEATURE(ENDPOINT_HALT)
 }
 
+// Полный сброс протокола Bulk-Only Transport (USB MSC BOT Reset Recovery):
+// на реальных флешках (ADATA и др.) при долгом стирании NAND или таймауте CSW
+// автомат BOT сбивается, и без этого все последующие команды падают с code 3/2/1.
+static void xhci_bot_reset(xhci_dev_t* d) {
+    xhci_control_nodata(d, 0x21, 0xFF, 0, 0);      // Bulk-Only Mass Storage Reset
+    sleep_ms(30);
+    xhci_clear_halt(d, 1);                         // Bulk IN
+    xhci_clear_halt(d, 0);                         // Bulk OUT
+    sleep_ms(30);
+}
+
 // Одна bulk-передача. Возвращает сколько байт реально прошло, <0 — ошибка.
 static int xhci_bulk(xhci_dev_t* d, int in, uint64_t buf_phys, uint32_t len) {
     xhci_trb_t* ring = in ? d->in_ring : d->out_ring;
@@ -136,7 +147,7 @@ static int xhci_bulk(xhci_dev_t* d, int in, uint64_t buf_phys, uint32_t len) {
     xhci_doorbell(d->slot, (uint32_t)dci);
 
     xhci_trb_t ev;
-    if (!xhci_wait_transfer(d->slot, dci, trb_phys, &ev, 1000)) { xhci_last_cc = -1; return -1; }
+    if (!xhci_wait_transfer(d->slot, dci, trb_phys, &ev, 5000)) { xhci_last_cc = -1; return -1; }
     int code = (int)(ev.status >> 24);
     xhci_last_cc = code;
     if (code == 6) {                               // STALL: точку надо оживить
@@ -282,8 +293,14 @@ static int msc_read(int h, uint32_t lba, uint32_t count, void* out) {
     while (count) {
         uint32_t n = count > per ? per : count;
         rw_cdb(cdb, SCSI_READ10, lba, n);
-        int rc = xhci_scsi(d, cdb, 10, s_io_phys + 64, n * d->block_size, 1, s_io_buf, s_io_phys);
-        if (rc != 0 && !xhci_dev_present(d)) { xhci_dev_gone(d); ret = -3; break; }   // выдернули на ходу
+        int rc = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            rc = xhci_scsi(d, cdb, 10, s_io_phys + 64, n * d->block_size, 1, s_io_buf, s_io_phys);
+            if (rc == 0) break;
+            if (!xhci_dev_present(d)) { xhci_dev_gone(d); ret = -3; break; }
+            xhci_bot_reset(d);
+        }
+        if (ret != 0) break;
         if (rc != 0) { complain("[xHCI] read failed at LBA ", lba, n, rc); ret = -2; break; }
         for (uint32_t i = 0; i < n * d->block_size; i++) dst[i] = s_io_buf[64 + i];
         dst += n * d->block_size;
@@ -312,8 +329,16 @@ static int msc_write(int h, uint32_t lba, uint32_t count, const void* in) {
         uint32_t bytes = n * d->block_size;
         for (uint32_t i = 0; i < bytes; i++) s_io_buf[64 + i] = src[i];
         rw_cdb(cdb, SCSI_WRITE10, lba, n);
-        int rc = xhci_scsi(d, cdb, 10, s_io_phys + 64, bytes, 0, s_io_buf, s_io_phys);
-        if (rc != 0 && !xhci_dev_present(d)) { xhci_dev_gone(d); ret = -3; break; }
+        int rc = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            rc = xhci_scsi(d, cdb, 10, s_io_phys + 64, bytes, 0, s_io_buf, s_io_phys);
+            if (rc == 0) break;
+            if (!xhci_dev_present(d)) { xhci_dev_gone(d); ret = -3; break; }
+            xhci_bot_reset(d);
+            // Восстанавливаем данные в буфере после сброса (на случай, если CSW перезаписал заголовок)
+            for (uint32_t i = 0; i < bytes; i++) s_io_buf[64 + i] = src[i];
+        }
+        if (ret != 0) break;
         if (rc != 0) { complain("[xHCI] write failed at LBA ", lba, n, rc); ret = -2; break; }
         src += bytes;
         lba += n;

@@ -1,16 +1,15 @@
 // =============================================================================
 // live_installer.c — Live-установщик overOS в ОЗУ (режим загрузки 1).
 //
-// При наличии /etc/live_installer на загрузочной FAT32-флешке:
-//   1. Полностью копирует пакет /install/sysroot.ovr в физическую ОЗУ (PMM).
-//   2. Запускает интерактивный мастер установки прямо из ОЗУ:
-//        - выбор файловой системы (FAT32 / ext2 / btrfs)
-//        - выбор размера корневого раздела (256 / 512 / 1024 МБ / весь диск)
-//        - выбор пакетов (Core, Desktop, overGram, Games: DOOM/Quake/overCraft)
-//   3. Для ext2 / btrfs создаёт 3-й раздел MBR (type 0x83) после 16 МБ /boot,
-//      форматирует его (ext2_format / btrfs_format) и перемонтирует корнем (/).
-//   4. Распаковывает только выбранные пакеты из ОЗУ, ставит /etc/oobe=0 и
-//      передаёт управление первоначальной настройке (OOBE).
+// Минимальная Live-среда на флешке содержит только ядро, минимальную оболочку
+// и единый архив /install/sysroot.ovr. При запуске:
+//   1. Архив /install/sysroot.ovr полностью загружается в ОЗУ (PMM).
+//   2. Однокнопочный TUI без прокрутки (нажал 1-4 / стрелки — сразу обновилось
+//      на месте, без Enter после каждой цифры; Esc — выход в обрезанную Live-среду).
+//   3. При выборе ext2 / btrfs раздел #1 (LBA 2048) переразмечается в MBR
+//      (type 0x83), форматируется прямо из ОЗУ, перемонтируется корнем (/) и
+//      в него распаковываются только выбранные пакеты (включая /sys/KERNEL.BIN).
+//   4. Ставится /etc/oobe=0 и выполняется перезагрузка в установленную ОС.
 // =============================================================================
 
 #include "live_installer.h"
@@ -28,11 +27,23 @@ extern void kputs(const char* str, uint32_t color);
 extern void kputc(char c, uint32_t color);
 extern void flush_buffer(void);
 extern void clear_screen(uint32_t color);
+extern void sys_reboot(void);
 
 #define PKG_CORE     1U
 #define PKG_DESKTOP  2U
 #define PKG_OVERGRAM 4U
 #define PKG_GAMES    8U
+
+#define KEY_NONE  0
+#define KEY_1     '1'
+#define KEY_2     '2'
+#define KEY_3     '3'
+#define KEY_4     '4'
+#define KEY_ENTER '\n'
+#define KEY_ESC   27
+#define KEY_BS    8
+#define KEY_UP    0x101
+#define KEY_DOWN  0x102
 
 typedef struct {
     char     magic[4]; // "OVR1"
@@ -68,6 +79,47 @@ static void li_print_bar(const char* label, uint32_t pct) {
     flush_buffer();
 }
 
+// Мгновенное чтение одного нажатия клавиши (без Enter) из очереди скан-кодов tty0
+static int li_read_key(void) {
+    int ext = 0;
+    for (;;) {
+        uint8_t sc = 0;
+        if (!tty_kbd_pop(0, &sc)) {
+            sched_sleep_ms(10);
+            continue;
+        }
+        if (sc == 0xE0) { ext = 1; continue; }
+        if (sc & 0x80)  { ext = 0; continue; } // отпускание клавиши
+        if (ext) {
+            ext = 0;
+            if (sc == 0x48) return KEY_UP;
+            if (sc == 0x50) return KEY_DOWN;
+            continue;
+        }
+        if (sc == 0x01) return KEY_ESC;
+        if (sc == 0x1C || sc == 0x39) return KEY_ENTER; // Enter / Space
+        if (sc == 0x0E) return KEY_BS;
+        if (sc == 0x02) return KEY_1;
+        if (sc == 0x03) return KEY_2;
+        if (sc == 0x04) return KEY_3;
+        if (sc == 0x05) return KEY_4;
+    }
+}
+
+static void li_header(int disk, uint32_t disk_mb, uint32_t bundle_mb) {
+    clear_screen(0x000033);
+    kputs("====================================================================\n", 0x55FFFF);
+    kputs("   overOS Live RAM Installer  /  Установщик overOS из ОЗУ           \n", 0xFFFFFF);
+    kputs("====================================================================\n", 0x55FFFF);
+    kputs("  Диск: USB #", 0xAAAAAA);
+    li_print_u32(disk >= 0 ? (uint32_t)disk : 0, 0xFFFFFF);
+    kputs(" (", 0xAAAAAA);
+    li_print_u32(disk_mb, 0xFFFFFF);
+    kputs(" МБ)   |   Архив в ОЗУ: ", 0xAAAAAA);
+    li_print_u32(bundle_mb, 0x55FF55);
+    kputs(" МБ (автономно)\n\n", 0x55FF55);
+}
+
 static void li_mkdir_parents(const char* path) {
     char tmp[512];
     int n = 0;
@@ -81,37 +133,35 @@ static void li_mkdir_parents(const char* path) {
     }
 }
 
-static uint32_t li_next_free_lba(int disk) {
-    uint8_t mbr[512] __attribute__((aligned(64)));
-    if (!blk_read(disk, 0, 1, mbr) || mbr[510] != 0x55 || mbr[511] != 0xAA) return 133120;
-    uint32_t end = 34816;
-    for (int i = 0; i < 2; i++) { // разделы 0 (stage2) и 1 (FAT32 /boot)
-        const uint8_t* e = mbr + 446 + i * 16;
-        if (!e[4]) continue;
-        uint32_t st = (uint32_t)e[8] | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
-        uint32_t sz = (uint32_t)e[12] | ((uint32_t)e[13] << 8) | ((uint32_t)e[14] << 16) | ((uint32_t)e[15] << 24);
-        if (st + sz > end) end = st + sz;
-    }
-    return (end + 2047U) & ~2047U; // выравнивание по 1 МБ
-}
-
-static int li_setup_mbr_part3(int disk, uint32_t part3_lba, uint32_t part3_secs) {
+// Находит слот раздела данных в MBR (первый не-0x7F раздел, обычно слот 1 на LBA 2048)
+// и переписывает его под выбранный тип (0x83 для ext2/btrfs) и размер.
+static int li_repartition_root(int disk, uint8_t ptype, uint32_t part_lba, uint32_t part_secs) {
     uint8_t mbr[512] __attribute__((aligned(64)));
     if (!blk_read(disk, 0, 1, mbr)) return 0;
     if (mbr[510] != 0x55 || mbr[511] != 0xAA) return 0;
-    // MBR entry #2 (3-й раздел, смещение 446 + 32 = 478)
-    uint8_t* e = mbr + 446 + 2 * 16;
-    for (int i = 0; i < 16; i++) e[i] = 0;
-    e[0] = 0x00; // не активный (загрузчик на 0x7F / FAT32 /boot)
-    e[4] = 0x83; // Linux native (ext2 / btrfs)
-    e[8]  = (uint8_t)(part3_lba & 0xFF);
-    e[9]  = (uint8_t)((part3_lba >> 8) & 0xFF);
-    e[10] = (uint8_t)((part3_lba >> 16) & 0xFF);
-    e[11] = (uint8_t)((part3_lba >> 24) & 0xFF);
-    e[12] = (uint8_t)(part3_secs & 0xFF);
-    e[13] = (uint8_t)((part3_secs >> 8) & 0xFF);
-    e[14] = (uint8_t)((part3_secs >> 16) & 0xFF);
-    e[15] = (uint8_t)((part3_secs >> 24) & 0xFF);
+
+    int slot = 1;
+    for (int i = 0; i < 4; i++) {
+        uint8_t t = mbr[446 + i * 16 + 4];
+        if (t && t != 0x7F) { slot = i; break; }
+    }
+    // Очищаем прочие слоты данных (чтобы не оставалось старых разделов)
+    for (int i = 0; i < 4; i++) {
+        if (mbr[446 + i * 16 + 4] == 0x7F) continue;
+        for (int b = 0; b < 16; b++) mbr[446 + i * 16 + b] = 0;
+    }
+
+    uint8_t* e = mbr + 446 + slot * 16;
+    e[0]  = 0x80; // активный раздел
+    e[4]  = ptype;
+    e[8]  = (uint8_t)(part_lba & 0xFF);
+    e[9]  = (uint8_t)((part_lba >> 8) & 0xFF);
+    e[10] = (uint8_t)((part_lba >> 16) & 0xFF);
+    e[11] = (uint8_t)((part_lba >> 24) & 0xFF);
+    e[12] = (uint8_t)(part_secs & 0xFF);
+    e[13] = (uint8_t)((part_secs >> 8) & 0xFF);
+    e[14] = (uint8_t)((part_secs >> 16) & 0xFF);
+    e[15] = (uint8_t)((part_secs >> 24) & 0xFF);
     return blk_write(disk, 0, 1, mbr);
 }
 
@@ -127,22 +177,22 @@ int live_installer_check_and_run(void) {
     kputs("   overOS Live RAM Installer  /  Установщик overOS из ОЗУ           \n", 0xFFFFFF);
     kputs("====================================================================\n\n", 0x55FFFF);
 
-    // 1. Копируем системный пакет /install/sysroot.ovr полностью в ОЗУ
+    // 1. Полностью копируем /install/sysroot.ovr в ОЗУ до любых изменений диска
     uint8_t* ram_buf = 0;
     if (bundle_sz >= sizeof(ovr_hdr_t)) {
         size_t pages = (bundle_sz + PAGE_SIZE - 1) / PAGE_SIZE;
         void* phys = pmm_alloc_pages(pages);
         if (!phys) {
-            kputs("[ERROR] Недостаточно ОЗУ для копирования Live-образа!\n", 0xFF5555);
+            kputs("[ERROR] Недостаточно ОЗУ для загрузки Live-архива!\n", 0xFF5555);
             flush_buffer();
             return 0;
         }
         ram_buf = (uint8_t*)PHYS_TO_VIRT(phys);
-        kputs("Копирование установочного образа в оперативную память...\n", 0xFFFF55);
+        kputs("Загрузка установочного архива в оперативную память...\n", 0xFFFF55);
         uint32_t done = 0;
         while (done < bundle_sz) {
             uint32_t chunk = bundle_sz - done;
-            if (chunk > 262144) chunk = 262144; // 256 КБ за шаг
+            if (chunk > 262144) chunk = 262144;
             fs_lock();
             int r = fs_read_at("/install/sysroot.ovr", done, ram_buf + done, chunk);
             fs_unlock();
@@ -150,88 +200,129 @@ int live_installer_check_and_run(void) {
             done += (uint32_t)r;
             li_print_bar("RAM Copy", (uint32_t)(((uint64_t)done * 100ULL) / bundle_sz));
         }
-        kputs("\nОбраз полностью загружен в ОЗУ (", 0x55FF55);
-        li_print_u32(bundle_sz / (1024 * 1024), 0xFFFFFF);
-        kputs(" МБ). Установщик работает автономно.\n\n", 0x55FF55);
-        flush_buffer();
-    } else {
-        kputs("[WARN] /install/sysroot.ovr не найден — будет выполнена быстрая разметка.\n\n", 0xFFFF55);
-        flush_buffer();
+        kputs("\n", 0xFFFFFF);
     }
 
     int disk = mount_root_disk();
     uint32_t disk_mb = (disk >= 0) ? blk_size_mb(disk) : 512;
-    kputs("Целевой диск: USB Disk #", 0xAAAAAA);
-    li_print_u32(disk >= 0 ? (uint32_t)disk : 0, 0xFFFFFF);
-    kputs(" (", 0xAAAAAA);
-    li_print_u32(disk_mb, 0xFFFFFF);
-    kputs(" МБ)\n\n", 0xAAAAAA);
+    uint32_t bundle_mb = (bundle_sz + (1024 * 1024 - 1)) / (1024 * 1024);
 
-    // 2. Выбор файловой системы
-    char line[32];
-    int fs_choice = FS_EXT2;
-    kputs("Шаг 1/3 — Выберите файловую систему для overOS:\n", 0x55FFFF);
-    kputs("  1) FAT32  (классическая, совместима с Windows/Linux)\n", 0xFFFFFF);
-    kputs("  2) ext2   (Linux POSIX ФС, 4К блоки, inode) [Рекомендуется]\n", 0x55FF55);
-    kputs("  3) btrfs  (CoW B-tree ФС с контрольными суммами CRC32C)\n", 0xFFFFFF);
-    kputs("> ", 0xFFFF55);
-    flush_buffer();
-    tty_line_read(0, line, sizeof(line));
-    if (line[0] == '1')      fs_choice = FS_FAT32;
-    else if (line[0] == '3') fs_choice = FS_BTRFS;
-    else                     fs_choice = FS_EXT2;
-
-    // 3. Выбор размера раздела
-    uint32_t size_mb = 512;
-    kputs("\nШаг 2/3 — Выберите размер корневого раздела:\n", 0x55FFFF);
-    kputs("  1) 256 МБ\n  2) 512 МБ\n  3) 1024 МБ\n  4) Весь доступный диск\n> ", 0xFFFFFF);
-    flush_buffer();
-    tty_line_read(0, line, sizeof(line));
-    if (line[0] == '1')      size_mb = 256;
-    else if (line[0] == '2') size_mb = 512;
-    else if (line[0] == '3') size_mb = 1024;
-    else                     size_mb = (disk_mb > 32) ? (disk_mb - 20) : 256;
-
-    // 4. Выбор пакетов
+    // 2. Однокнопочный мастер установки (шаги 1..3 без прокрутки и лишних Enter)
+    int step = 1;
+    int fs_idx = 1;     // 0=FAT32, 1=ext2, 2=btrfs
+    int sz_idx = 1;     // 0=256M, 1=512M, 2=1024M, 3=весь диск
     uint32_t pkgs = PKG_CORE | PKG_DESKTOP | PKG_OVERGRAM;
-    for (;;) {
-        kputs("\nШаг 3/3 — Состав устанавливаемых пакетов (введите 2-4 для переключения, Enter для старта):\n", 0x55FFFF);
-        kputs("  [X] 1) Core System (ядро, драйверы, POSIX ELF, libc) [обязательно]\n", 0xAAAAAA);
-        kputs((pkgs & PKG_DESKTOP)  ? "  [X]" : "  [ ]", 0x55FF55);
-        kputs(" 2) Desktop Suite (рабочий стол, overFiles, overWeb, overTerm)\n", 0xFFFFFF);
-        kputs((pkgs & PKG_OVERGRAM) ? "  [X]" : "  [ ]", 0x55FF55);
-        kputs(" 3) overGram (Telegram MTProto 2.0 клиент)\n", 0xFFFFFF);
-        kputs((pkgs & PKG_GAMES)    ? "  [X]" : "  [ ]", 0x55FF55);
-        kputs(" 4) Игры (DOOM, Quake 2/3, overCraft)\n", 0xFFFFFF);
-        kputs("Enter = Начать установку > ", 0xFFFF55);
-        flush_buffer();
-        tty_line_read(0, line, sizeof(line));
-        if (line[0] == '2')      pkgs ^= PKG_DESKTOP;
-        else if (line[0] == '3') pkgs ^= PKG_OVERGRAM;
-        else if (line[0] == '4') pkgs ^= PKG_GAMES;
-        else break;
+
+    while (step >= 1 && step <= 3) {
+        li_header(disk, disk_mb, bundle_mb);
+        if (step == 1) {
+            kputs("Шаг 1/3 — Файловая система для overOS:\n\n", 0x55FFFF);
+            kputs(fs_idx == 0 ? "  [*] " : "  [ ] ", fs_idx == 0 ? 0x55FF55 : 0xAAAAAA);
+            kputs("1) FAT32  (совместима с Windows/Linux)\n", fs_idx == 0 ? 0xFFFFFF : 0xAAAAAA);
+            kputs(fs_idx == 1 ? "  [*] " : "  [ ] ", fs_idx == 1 ? 0x55FF55 : 0xAAAAAA);
+            kputs("2) ext2   (Linux POSIX ФС, 4К блоки, inode) [Рекомендуется]\n", fs_idx == 1 ? 0xFFFFFF : 0xAAAAAA);
+            kputs(fs_idx == 2 ? "  [*] " : "  [ ] ", fs_idx == 2 ? 0x55FF55 : 0xAAAAAA);
+            kputs("3) btrfs  (CoW B-tree ФС с CRC32C)\n", fs_idx == 2 ? 0xFFFFFF : 0xAAAAAA);
+            kputs("\n[1-3 / Стрелки] Выбор   [Enter] Далее   [Esc] Выйти в Live-оболочку\n", 0xFFFF55);
+            flush_buffer();
+
+            int k = li_read_key();
+            if (k == KEY_1) fs_idx = 0;
+            else if (k == KEY_2) fs_idx = 1;
+            else if (k == KEY_3) fs_idx = 2;
+            else if (k == KEY_UP && fs_idx > 0) fs_idx--;
+            else if (k == KEY_DOWN && fs_idx < 2) fs_idx++;
+            else if (k == KEY_ENTER) step = 2;
+            else if (k == KEY_ESC) { step = 0; break; }
+        } else if (step == 2) {
+            kputs("Шаг 2/3 — Размер корневого раздела:\n\n", 0x55FFFF);
+            const char* labels[4] = {
+                "1) 256 МБ",
+                "2) 512 МБ",
+                "3) 1024 МБ",
+                "4) Весь доступный диск"
+            };
+            for (int i = 0; i < 4; i++) {
+                kputs(sz_idx == i ? "  [*] " : "  [ ] ", sz_idx == i ? 0x55FF55 : 0xAAAAAA);
+                kputs(labels[i], sz_idx == i ? 0xFFFFFF : 0xAAAAAA);
+                kputs("\n", 0xFFFFFF);
+            }
+            kputs("\n[1-4 / Стрелки] Выбор   [Enter] Далее   [Backspace] Назад   [Esc] Выход\n", 0xFFFF55);
+            flush_buffer();
+
+            int k = li_read_key();
+            if (k == KEY_1) sz_idx = 0;
+            else if (k == KEY_2) sz_idx = 1;
+            else if (k == KEY_3) sz_idx = 2;
+            else if (k == KEY_4) sz_idx = 3;
+            else if (k == KEY_UP && sz_idx > 0) sz_idx--;
+            else if (k == KEY_DOWN && sz_idx < 3) sz_idx++;
+            else if (k == KEY_BS) step = 1;
+            else if (k == KEY_ENTER) step = 3;
+            else if (k == KEY_ESC) { step = 0; break; }
+        } else if (step == 3) {
+            kputs("Шаг 3/3 — Состав устанавливаемых пакетов (нажмите 2-4 для переключения):\n\n", 0x55FFFF);
+            kputs("  [X] 1) Core System (ядро, драйверы, POSIX ELF, libc) [обязательно]\n", 0xAAAAAA);
+            kputs((pkgs & PKG_DESKTOP)  ? "  [X] " : "  [ ] ", (pkgs & PKG_DESKTOP)  ? 0x55FF55 : 0x777777);
+            kputs("2) Desktop Suite (рабочий стол, overFiles, overWeb, overTerm)\n", 0xFFFFFF);
+            kputs((pkgs & PKG_OVERGRAM) ? "  [X] " : "  [ ] ", (pkgs & PKG_OVERGRAM) ? 0x55FF55 : 0x777777);
+            kputs("3) overGram (Telegram MTProto 2.0 клиент)\n", 0xFFFFFF);
+            kputs((pkgs & PKG_GAMES)    ? "  [X] " : "  [ ] ", (pkgs & PKG_GAMES)    ? 0x55FF55 : 0x777777);
+            kputs("4) Игры (DOOM, Quake 2/3, overCraft)\n", 0xFFFFFF);
+            kputs("\n[2-4] Вкл/выкл пакет   [Enter] Начать установку   [Backspace] Назад   [Esc] Выход\n", 0xFFFF55);
+            flush_buffer();
+
+            int k = li_read_key();
+            if (k == KEY_2) pkgs ^= PKG_DESKTOP;
+            else if (k == KEY_3) pkgs ^= PKG_OVERGRAM;
+            else if (k == KEY_4) pkgs ^= PKG_GAMES;
+            else if (k == KEY_BS) step = 2;
+            else if (k == KEY_ENTER) step = 4;
+            else if (k == KEY_ESC) { step = 0; break; }
+        }
     }
 
-    // 5. Разметка и форматирование
-    kputs("\nПодготовка разделов и форматирование...\n", 0xFFFF55);
+    // Если пользователь отменил установку — выходим в урезанную Live-оболочку
+    if (step == 0) {
+        clear_screen(0x000000);
+        kputs("====================================================================\n", 0xFFFF55);
+        kputs("  overOS Live-RAM (установка не завершена)                          \n", 0xFF5555);
+        kputs("  На флешке находится только минимальная среда установщика без      \n", 0xAAAAAA);
+        kputs("  рабочего стола и программ. Перезагрузите ПК для запуска установки.\n", 0xAAAAAA);
+        kputs("====================================================================\n\n", 0xFFFF55);
+        flush_buffer();
+        return 0;
+    }
+
+    int fs_choice = (fs_idx == 0) ? FS_FAT32 : (fs_idx == 1 ? FS_EXT2 : FS_BTRFS);
+    uint32_t size_mb = (sz_idx == 0) ? 256 : (sz_idx == 1 ? 512 : (sz_idx == 2 ? 1024 : (disk_mb > 16 ? disk_mb - 4 : 256)));
+
+    // 3. Разметка и форматирование прямо из ОЗУ
+    li_header(disk, disk_mb, bundle_mb);
+    kputs("Подготовка разделов и форматирование...\n", 0xFFFF55);
     flush_buffer();
+
     if (fs_choice == FS_EXT2 || fs_choice == FS_BTRFS) {
         blk_dev_t* bd = blk_get(disk);
-        uint32_t part3_lba = li_next_free_lba(disk); // сразу после FAT32 /boot без перекрытия!
-        uint32_t max_secs = (bd && bd->blocks > part3_lba + 4096) ? (bd->blocks - part3_lba) : 0;
+        uint32_t part_lba = 2048; // 1 МБ (сразу после MBR и Stage 2)
+        uint32_t max_secs = (bd && bd->blocks > part_lba + 4096) ? (bd->blocks - part_lba) : 0;
         uint32_t want_secs = size_mb * 2048U;
         if (want_secs > max_secs) want_secs = max_secs;
         if (want_secs < 65536) {
-            kputs("[ERROR] На диске недостаточно места для раздела ext2/btrfs!\n", 0xFF5555);
+            kputs("[ERROR] На диске недостаточно места!\n", 0xFF5555);
             flush_buffer();
             return 0;
         }
-        li_setup_mbr_part3(disk, part3_lba, want_secs);
+        if (!li_repartition_root(disk, 0x83, part_lba, want_secs)) {
+            kputs("[ERROR] Не удалось обновить таблицу разделов MBR!\n", 0xFF5555);
+            flush_buffer();
+            return 0;
+        }
         int fmt_ok = (fs_choice == FS_EXT2)
-            ? ext2_format(disk, part3_lba, want_secs, "OVEROS_EXT2")
-            : btrfs_format(disk, part3_lba, want_secs, "OVEROS_BTRFS");
+            ? ext2_format(disk, part_lba, want_secs, "OVEROS_EXT2")
+            : btrfs_format(disk, part_lba, want_secs, "OVEROS_BTRFS");
         if (!fmt_ok) {
-            kputs("[ERROR] Ошибка форматирования целевого раздела!\n", 0xFF5555);
+            kputs("[ERROR] Ошибка форматирования раздела!\n", 0xFF5555);
             flush_buffer();
             return 0;
         }
@@ -242,19 +333,20 @@ int live_installer_check_and_run(void) {
         kputs(" МБ). Монтирование нового корня...\n", 0xAAAAAA);
         flush_buffer();
 
-        if (!mount_remount_root(disk, part3_lba, fs_choice)) {
+        if (!mount_remount_root(disk, part_lba, fs_choice)) {
             kputs("[ERROR] Не удалось смонтировать новый корневой раздел!\n", 0xFF5555);
             flush_buffer();
             return 0;
         }
     } else {
-        // FAT32: убираем маркер Live-установщика
+        // FAT32: убираем маркер и архив установщика, распаковываем поверх
         fs_lock();
         fs_remove_file("/etc/live_installer");
+        fs_remove_file("/install/sysroot.ovr");
         fs_unlock();
     }
 
-    // 6. Распаковка выбранных пакетов из ОЗУ на новую ФС
+    // 4. Распаковка выбранных пакетов из ОЗУ на новую ФС
     if (ram_buf && bundle_sz >= sizeof(ovr_hdr_t)) {
         const ovr_hdr_t* hdr = (const ovr_hdr_t*)ram_buf;
         if (hdr->magic[0] == 'O' && hdr->magic[1] == 'V' && hdr->magic[2] == 'R' && hdr->magic[3] == '1') {
@@ -273,7 +365,7 @@ int live_installer_check_and_run(void) {
                 const uint8_t* fdata = ram_buf + pos + rec->path_len;
                 pos += rec->path_len + rec->data_len;
 
-                if ((rec->pkg_mask & pkgs) == 0) continue; // пакет исключён пользователем!
+                if ((rec->pkg_mask & pkgs) == 0) continue;
 
                 fs_lock();
                 if (rec->is_dir) {
@@ -285,7 +377,7 @@ int live_installer_check_and_run(void) {
                 }
                 fs_unlock();
                 written++;
-                if ((i & 7) == 0 || i + 1 == total) {
+                if ((i & 3) == 0 || i + 1 == total) {
                     li_print_bar("Install ", (uint32_t)(((uint64_t)(i + 1) * 100ULL) / total));
                 }
             }
@@ -295,15 +387,15 @@ int live_installer_check_and_run(void) {
         }
     }
 
-    // 7. Гарантируем запуск первоначальной настройки (OOBE) после установки
+    // 5. Ставим флаг OOBE (первоначальная настройка) и перезагружаем ПК в основную ОС
     fs_lock();
     if (!fs_dir_exists("/etc")) fs_make_folder("/etc");
     fs_write_file("/etc/oobe", "0\n", 2);
     fs_unlock();
 
-    kputs("\n[OK] Установка завершена! Переход к первоначальной настройке (OOBE)...\n", 0x55FF55);
+    kputs("\n[OK] Установка overOS завершена! Перезагрузка в установленную систему...\n", 0x55FF55);
     flush_buffer();
-    sched_sleep_ms(1200);
-    clear_screen(0x000000);
+    sched_sleep_ms(1500);
+    sys_reboot();
     return 1;
 }

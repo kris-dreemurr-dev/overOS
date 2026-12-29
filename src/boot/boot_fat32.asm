@@ -73,45 +73,83 @@ enter_unreal:
     ret
 
 ; =============================================================================
-; FAT32: boot from file — загрузка /sys/kernel.bin
-;   MBR -> раздел FAT32 -> BPB -> обход пути по каталогам -> цепочка кластеров по FAT
-;   -> INT 13h читает кластер в BOUNCE, затем копия выше 1 МБ через Unreal Mode.
+; fs_load_kernel — единый тихий загрузчик /sys/kernel.bin и /sys/display.cfg
+;   Перебирает разделы MBR:
+;     * 0x0B / 0x0C -> FAT32
+;     * 0x83        -> ext2 (magic 0xEF53 @ +1024) или btrfs ("_BHRfS_M" @ +64K)
+;   В норме ничего не печатает. Вывод — только при ошибке или отсутствии ядра.
 ; =============================================================================
-fat_load_kernel:
-    ; ---- 1. MBR: ищем раздел FAT32 (тип 0x0B или 0x0C) ----
+fs_load_kernel:
+    mov byte [CFG_BUF], 0
     xor eax, eax
     mov bx, MBR_BUF
     call read_sector
+
     mov si, MBR_BUF + 446
     mov cx, 4
-.part:
-    mov al, [si + 4]
-    cmp al, 0x0B
-    je .found
-    cmp al, 0x0C
-    je .found
-    add si, 16
-    loop .part
-    mov si, msg_fat_nopart
-    jmp fat_fatal
-.found:
-    mov eax, [si + 8]               ; LBA начала раздела
+.scan_part:
+    push cx
+    push si
+    mov dl, [si + 4]
+    test dl, dl
+    jz .next_part
+    cmp dl, 0x7F                    ; служебный раздел Stage 2
+    je .next_part
+    mov eax, [si + 8]
+    test eax, eax
+    jz .next_part
     mov [part_lba], eax
 
-    ; ---- 2. BPB = первый сектор раздела ----
+    cmp dl, 0x0B
+    je .do_fat
+    cmp dl, 0x0C
+    je .do_fat
+    cmp dl, 0x83
+    je .do_linux
+    jmp .next_part
+
+.do_fat:
+    call fat_try_load
+    jnc .ok
+    jmp .next_part
+
+.do_linux:
+    call ext2_try_load
+    jnc .ok
+    call btrfs_try_load
+    jnc .ok
+
+.next_part:
+    pop si
+    pop cx
+    add si, 16
+    loop .scan_part
+
+    mov si, msg_no_kernel
+    jmp fat_fatal
+
+.ok:
+    pop si
+    pop cx
+    ret
+
+; =============================================================================
+; FAT32: загрузка /sys/kernel.bin и /sys/display.cfg (CF=0 при успехе, CF=1 иначе)
+; =============================================================================
+fat_try_load:
+    mov eax, [part_lba]
     mov bx, BPB_BUF
     call read_sector
     cmp word [BPB_BUF + 510], 0xAA55
-    jne .bad_bpb
+    jne .fail
     cmp word [BPB_BPS], 512
-    jne .bad_bpb
+    jne .fail
     cmp byte [BPB_SPC], 0
-    je .bad_bpb
-    cmp dword [BPB_SPF], 0          ; у FAT12/16 это поле равно 0 -> не FAT32
-    je .bad_bpb
+    je .fail
+    cmp dword [BPB_SPF], 0
+    je .fail
 
-    ; fat_lba  = начало раздела + зарезервированные секторы   (абсолютный LBA первой FAT)
-    ; data_lba = fat_lba + число_FAT * секторов_на_FAT         (здесь начинается кластер №2)
+    mov dword [fat_cached], 0xFFFFFFFF
     movzx eax, word [BPB_RSVD]
     add eax, [part_lba]
     mov [fat_lba], eax
@@ -120,28 +158,635 @@ fat_load_kernel:
     add eax, ecx
     mov [data_lba], eax
 
-    ; ---- 3. путь -> первый кластер файла и размер ----
     mov si, kernel_path
-    call walk_path                  ; EAX = первый кластер, EDX = размер в байтах
-    jc .no_file
+    call walk_path                  ; EAX = первый кластер, EDX = размер
+    jc .fail
     cmp edx, KERNEL_MAX
     ja .too_big
-
-    ; ---- 4. читаем цепочку кластеров и копируем в 0x100000 ----
     call load_file
+    call fat_load_config
+    clc
     ret
-
-.bad_bpb:
-    mov si, msg_fat_bpb
-    jmp fat_fatal
 .too_big:
     mov si, msg_fat_big
     jmp fat_fatal
-.no_file:
-    mov si, msg_fat_nofile
-    call print
-    mov si, kernel_path
+.fail:
+    stc
+    ret
+
+; =============================================================================
+; ext2: загрузка /sys/kernel.bin и /sys/display.cfg (1K / 2K / 4K блоки)
+;   Использует 0x1000:0x0000 (4 КБ) для буфера блока / таблицы косвенных блоков.
+; =============================================================================
+EXT2_SEG        equ 0x1000
+
+ext2_try_load:
+    ; Суперблок на смещении +1024 (part_lba + 2, 2 сектора -> BOUNCE)
+    mov eax, [part_lba]
+    add eax, 2
+    mov bx, BOUNCE
+    mov dx, 2
+    call read_chunk
+    cmp word [BOUNCE + 0x38], 0xEF53
+    jne .fail
+
+    mov cl, [BOUNCE + 0x18]         ; s_log_block_size (0=1K, 1=2K, 2=4K)
+    cmp cl, 2
+    ja .fail
+    mov eax, 1024
+    shl eax, cl
+    mov [e2_blk_sz], eax
+    shr eax, 9
+    mov [e2_spb], eax               ; секторов на блок (2, 4 или 8)
+
+    mov eax, [BOUNCE + 0x28]        ; s_inodes_per_group
+    test eax, eax
+    jz .fail
+    mov [e2_ipg], eax
+
+    mov word [e2_ino_sz], 128
+    cmp dword [BOUNCE + 0x4C], 1    ; s_rev_level >= 1?
+    jb .got_isz
+    mov ax, [BOUNCE + 0x58]
+    cmp ax, 128
+    jb .got_isz
+    mov [e2_ino_sz], ax
+.got_isz:
+    ; BGDT: блок 2 для 1K-блоков, блок 1 для 2K/4K
+    mov eax, 1
+    cmp dword [e2_blk_sz], 1024
+    jne .bgdt_ok
+    mov eax, 2
+.bgdt_ok:
+    imul eax, [e2_spb]
+    add eax, [part_lba]
+    mov [e2_bgdt_lba], eax
+
+    ; Ищем /sys (от корня inode=2) -> /sys/kernel.bin
+    mov eax, 2
+    mov si, str_sys
+    call e2_find_in_dir
+    jc .fail
+    mov [e2_sys_ino], eax
+
+    mov si, str_kernel_bin
+    call e2_find_in_dir
+    jc .fail
+    call e2_load_inode_file
+    jc .fail
+
+    ; Необязательный /sys/display.cfg
+    mov eax, [e2_sys_ino]
+    mov si, str_display_cfg
+    call e2_find_in_dir
+    jc .done
+    call e2_load_cfg
+.done:
+    clc
+    ret
+.fail:
+    stc
+    ret
+
+; e2_read_inode: EAX = номер inode (1-based) -> заполняет e2_ino_buf (128 байт)
+e2_read_inode:
+    pushad
+    dec eax
+    xor edx, edx
+    div dword [e2_ipg]              ; EAX = group, EDX = index in group
+    push edx
+    ; Читаем нужный сектор BGDT (32 байта на группу -> 16 групп на сектор)
+    mov ebx, eax
+    shr eax, 4
+    add eax, [e2_bgdt_lba]
+    push ebx
+    mov bx, DIRBUF
+    call read_sector
+    pop ebx
+    and ebx, 15
+    shl ebx, 5                      ; * 32
+    mov eax, [DIRBUF + bx + 8]      ; bg_inode_table (номер блока)
+    imul eax, [e2_spb]
+    add eax, [part_lba]             ; LBA начала таблицы inode группы
+    pop edx                         ; index in group
+    movzx ecx, word [e2_ino_sz]
+    imul edx, ecx                   ; байтовое смещение в таблице inode
+    mov ecx, edx
+    shr edx, 9
+    add eax, edx
+    and ecx, 511
+    mov bx, DIRBUF
+    call read_sector
+    mov si, DIRBUF
+    add si, cx
+    mov di, e2_ino_buf
+    mov cx, 64                      ; 128 байт = 64 слова
+    rep movsw
+    popad
+    ret
+
+; e2_find_in_dir: EAX = dir inode, DS:SI -> имя (ASCIIZ, регистр не важен)
+;   out: CF=0 -> EAX = child inode; CF=1 -> не найдено
+e2_find_in_dir:
+    mov [e2_want_name], si
+    call e2_read_inode
+    ; Обходим прямые блоки каталога i_block[0..11]
+    mov cx, 12
+    mov bp, e2_ino_buf + 40
+.dir_blk:
+    mov eax, [bp]
+    test eax, eax
+    jz .next_blk
+    push cx
+    push bp
+    imul eax, [e2_spb]
+    add eax, [part_lba]
+    mov dx, [e2_spb]
+    mov bx, BOUNCE
+    call read_chunk                 ; весь блок каталога (<= 4 КБ) в BOUNCE
+
+    mov di, BOUNCE
+    mov cx, [e2_blk_sz]
+.de_loop:
+    cmp cx, 8
+    jb .blk_end
+    mov ax, [di + 4]                ; rec_len
+    cmp ax, 8
+    jb .blk_end
+    cmp dword [di], 0               ; inode == 0 -> пустая запись
+    je .de_next
+    movzx bx, byte [di + 6]         ; name_len
+    test bx, bx
+    jz .de_next
+    push di
+    push cx
+    push ax
+    lea di, [di + 8]                ; имя в dirent
+    mov si, [e2_want_name]
+    call str_ieq_len                ; DS:SI (ASCIIZ) == ES:DI (len BX)?
+    pop ax
+    pop cx
+    pop di
+    jc .de_next
+    ; Нашли!
+    mov eax, [di]
+    pop bp
+    pop cx
+    clc
+    ret
+.de_next:
+    add di, ax
+    sub cx, ax
+    ja .de_loop
+.blk_end:
+    pop bp
+    pop cx
+.next_blk:
+    add bp, 4
+    loop .dir_blk
+    stc
+    ret
+
+; e2_load_inode_file: EAX = file inode -> загружает в KERNEL_PHYS
+e2_load_inode_file:
+    call e2_read_inode
+    mov edx, [e2_ino_buf + 4]       ; i_size
+    test edx, edx
+    jz .fail
+    cmp edx, KERNEL_MAX
+    ja .too_big
+    add edx, 511
+    shr edx, 9
+    mov [secs_left], edx
+    mov dword [hi_dest], KERNEL_PHYS
+
+    ; 1. Прямые блоки i_block[0..11]
+    mov cx, 12
+    mov si, e2_ino_buf + 40
+.direct:
+    cmp dword [secs_left], 0
+    je .done
+    mov eax, [si]
+    call e2_load_block
+    add si, 4
+    loop .direct
+
+    ; 2. Одинарный косвенный блок i_block[12] (покрывает до 4 МиБ при 4K блоках)
+    cmp dword [secs_left], 0
+    je .done
+    mov eax, [e2_ino_buf + 40 + 48]
+    test eax, eax
+    jz .fail
+    imul eax, [e2_spb]
+    add eax, [part_lba]
+    mov dx, [e2_spb]
+    push es
+    mov bx, EXT2_SEG
+    mov es, bx
+    xor bx, bx
+    call read_chunk_es              ; таблица указателей блоков -> EXT2_SEG:0000
+    pop es
+
+    mov ecx, [e2_blk_sz]
+    shr ecx, 2                      ; число записей (256 / 512 / 1024)
+    xor si, si
+.ind_loop:
+    cmp dword [secs_left], 0
+    je .done
+    push es
+    mov ax, EXT2_SEG
+    mov es, ax
+    mov eax, [es:si]
+    pop es
+    call e2_load_block
+    add si, 4
+    dec ecx
+    jnz .ind_loop
+
+.done:
+    cmp dword [secs_left], 0
+    jne .fail
+    clc
+    ret
+.too_big:
+    mov si, msg_fat_big
     jmp fat_fatal
+.fail:
+    stc
+    ret
+
+; e2_load_block: EAX = номер блока -> читает min(e2_spb, secs_left) секторов и copy_up
+e2_load_block:
+    pushad
+    test eax, eax
+    jz .zero_blk
+    imul eax, [e2_spb]
+    add eax, [part_lba]
+    mov edx, [e2_spb]
+    cmp edx, [secs_left]
+    jbe .n_ok
+    mov edx, [secs_left]
+.n_ok:
+    mov bx, BOUNCE
+    call read_chunk
+    call copy_up
+    sub [secs_left], edx
+.zero_blk:
+    popad
+    ret
+
+; e2_load_cfg: EAX = inode /sys/display.cfg -> первый сектор в CFG_BUF
+e2_load_cfg:
+    call e2_read_inode
+    mov edx, [e2_ino_buf + 4]
+    test edx, edx
+    jz .none
+    mov eax, [e2_ino_buf + 40]      ; первый прямой блок
+    test eax, eax
+    jz .none
+    imul eax, [e2_spb]
+    add eax, [part_lba]
+    mov bx, CFG_BUF
+    call read_sector
+    cmp edx, CFG_MAX
+    jbe .term
+    mov edx, CFG_MAX
+.term:
+    mov byte [CFG_BUF + edx], 0
+.none:
+    ret
+
+; =============================================================================
+; btrfs: загрузка /sys/kernel.bin и /sys/display.cfg (суперблок @ +64K, лист 16K)
+;   Лист 16 КБ читаем в EXT2_SEG:0000 (0x10000..0x13FFF).
+; =============================================================================
+btrfs_try_load:
+    ; Суперблок на смещении +64 КБ (part_lba + 128)
+    mov eax, [part_lba]
+    add eax, 128
+    mov bx, BOUNCE
+    call read_sector
+    cmp dword [BOUNCE + 0x40], 0x5248425F   ; "_BHR"
+    jne .fail
+    cmp dword [BOUNCE + 0x44], 0x4D5F5366   ; "fS_M"
+    jne .fail
+
+    ; Читаем Root Tree (16 КБ = 32 сектора) -> EXT2_SEG:0000
+    mov eax, [BOUNCE + 0x50]        ; root_tree_addr (low 32)
+    shr eax, 9
+    add eax, [part_lba]
+    call bt_read_leaf
+
+    ; Ищем BTRFS_ROOT_ITEM_KEY (objectid=5, type=132) -> fs_tree_addr (+176)
+    push es
+    mov ax, EXT2_SEG
+    mov es, ax
+    mov ecx, [es:96]                ; nritems
+    mov si, 101                     ; начало массива btrfs_item_t (по 25 байт)
+.rt_loop:
+    test ecx, ecx
+    jz .rt_fail
+    cmp dword [es:si], 5            ; objectid == 5 (FS_TREE)
+    jne .rt_next
+    cmp byte [es:si + 8], 132       ; type == BTRFS_ROOT_ITEM_KEY
+    jne .rt_next
+    mov bx, [es:si + 17]            ; data_offset (relative to header end 101)
+    mov eax, [es:bx + 101 + 176]    ; fs_tree_addr (low 32)
+    pop es
+    jmp .got_fs_tree
+.rt_next:
+    add si, 25
+    dec ecx
+    jmp .rt_loop
+.rt_fail:
+    pop es
+.fail:
+    stc
+    ret
+
+.got_fs_tree:
+    shr eax, 9
+    add eax, [part_lba]
+    call bt_read_leaf               ; FS Tree лист 16 КБ -> EXT2_SEG:0000
+
+    ; 1. / (ino=256) -> "sys"
+    mov eax, 256
+    mov si, str_sys
+    call bt_find_dir
+    jc .fail
+    mov [e2_sys_ino], eax
+
+    ; 2. /sys -> "kernel.bin"
+    mov si, str_kernel_bin
+    call bt_find_dir
+    jc .fail
+    call bt_load_extent
+    jc .fail
+
+    ; 3. Необязательный /sys/display.cfg
+    mov eax, [e2_sys_ino]
+    mov si, str_display_cfg
+    call bt_find_dir
+    jc .done
+    call bt_load_cfg
+.done:
+    clc
+    ret
+
+; bt_read_leaf: EAX = LBA начала 16-КБ листа -> читает 32 сектора в EXT2_SEG:0000
+bt_read_leaf:
+    pushad
+    push es
+    mov bx, EXT2_SEG
+    mov es, bx
+    xor bx, bx
+    mov dx, 16
+    call read_chunk_es
+    add eax, 16
+    mov bx, 8192
+    mov dx, 16
+    call read_chunk_es
+    pop es
+    popad
+    ret
+
+; bt_find_dir: EAX = parent ino, DS:SI -> имя (ASCIIZ) -> CF=0, EAX = child ino
+bt_find_dir:
+    push es
+    mov [e2_want_name], si
+    mov edx, eax
+    mov ax, EXT2_SEG
+    mov es, ax
+    mov ecx, [es:96]                ; nritems
+    mov si, 101
+.loop:
+    test ecx, ecx
+    jz .not_found
+    cmp [es:si], edx                ; key.objectid == parent_ino
+    jne .next
+    mov al, [es:si + 8]             ; key.type
+    cmp al, 84                      ; DIR_ITEM
+    je .chk
+    cmp al, 96                      ; DIR_INDEX
+    jne .next
+.chk:
+    mov di, [es:si + 17]            ; data_offset
+    add di, 101
+    mov bx, [es:di + 27]            ; name_len
+    push di
+    push si
+    push ecx
+    add di, 30                      ; имя начинается с +30
+    mov si, [e2_want_name]
+    call str_ieq_len
+    pop ecx
+    pop si
+    pop di
+    jc .next
+    mov eax, [es:di]                ; location.objectid
+    pop es
+    clc
+    ret
+.next:
+    add si, 25
+    dec ecx
+    jmp .loop
+.not_found:
+    pop es
+    stc
+    ret
+
+; bt_load_extent: EAX = file ino -> загружает EXTENT_DATA в KERNEL_PHYS
+bt_load_extent:
+    push es
+    mov edx, eax
+    mov ax, EXT2_SEG
+    mov es, ax
+    mov ecx, [es:96]
+    mov si, 101
+.loop:
+    test ecx, ecx
+    jz .fail
+    cmp [es:si], edx
+    jne .next
+    cmp byte [es:si + 8], 108       ; EXTENT_DATA
+    jne .next
+    mov di, [es:si + 17]
+    add di, 101
+    cmp byte [es:di + 20], 1        ; regular extent (1)
+    jne .next
+    mov eax, [es:di + 21]           ; disk_bytenr (low 32)
+    mov ebx, [es:di + 45]           ; num_bytes (low 32)
+    pop es
+    test ebx, ebx
+    jz .fail_no_pop
+    cmp ebx, KERNEL_MAX
+    ja .too_big
+    shr eax, 9
+    add eax, [part_lba]             ; LBA начала файла
+    add ebx, 511
+    shr ebx, 9
+    mov [secs_left], ebx
+    mov dword [hi_dest], KERNEL_PHYS
+.rd:
+    cmp dword [secs_left], 0
+    je .ok
+    mov edx, [secs_left]
+    cmp edx, BOUNCE_SECTORS
+    jbe .n_ok
+    mov edx, BOUNCE_SECTORS
+.n_ok:
+    mov bx, BOUNCE
+    call read_chunk
+    call copy_up
+    add eax, edx
+    sub [secs_left], edx
+    jmp .rd
+.ok:
+    clc
+    ret
+.next:
+    add si, 25
+    dec ecx
+    jmp .loop
+.fail:
+    pop es
+.fail_no_pop:
+    stc
+    ret
+.too_big:
+    mov si, msg_fat_big
+    jmp fat_fatal
+
+; bt_load_cfg: EAX = ino /sys/display.cfg -> CFG_BUF
+bt_load_cfg:
+    push es
+    mov edx, eax
+    mov ax, EXT2_SEG
+    mov es, ax
+    mov ecx, [es:96]
+    mov si, 101
+.loop:
+    test ecx, ecx
+    jz .done
+    cmp [es:si], edx
+    jne .next
+    cmp byte [es:si + 8], 108
+    jne .next
+    mov di, [es:si + 17]
+    add di, 101
+    mov al, [es:di + 20]
+    cmp al, 0                       ; inline extent
+    je .inline
+    cmp al, 1                       ; regular extent
+    jne .done
+    mov eax, [es:di + 21]
+    mov edx, [es:di + 45]
+    pop es
+    shr eax, 9
+    add eax, [part_lba]
+    mov bx, CFG_BUF
+    call read_sector
+    cmp edx, CFG_MAX
+    jbe .term
+    mov edx, CFG_MAX
+.term:
+    mov byte [CFG_BUF + edx], 0
+    ret
+.inline:
+    mov cx, [es:di + 8]             ; ram_bytes
+    cmp cx, CFG_MAX
+    jbe .cp_ok
+    mov cx, CFG_MAX
+.cp_ok:
+    mov bx, CFG_BUF
+    add di, 21
+.cp:
+    test cx, cx
+    jz .cp_end
+    mov al, [es:di]
+    mov [bx], al
+    inc di
+    inc bx
+    dec cx
+    jmp .cp
+.cp_end:
+    mov byte [bx], 0
+    pop es
+    ret
+.next:
+    add si, 25
+    dec ecx
+    jmp .loop
+.done:
+    pop es
+    ret
+
+; str_ieq_len: сравнение DS:SI (ASCIIZ) с ES:DI длиной BX (без учёта регистра)
+;   out: CF=0 равны, CF=1 разные
+str_ieq_len:
+    push ax
+    push bx
+    push si
+    push di
+.cmp:
+    test bx, bx
+    jz .end_target
+    mov al, [si]
+    test al, al
+    jz .neq
+    mov ah, [es:di]
+    cmp al, 'A'
+    jb .a1
+    cmp al, 'Z'
+    ja .a1
+    add al, 0x20
+.a1:
+    cmp ah, 'A'
+    jb .a2
+    cmp ah, 'Z'
+    ja .a2
+    add ah, 0x20
+.a2:
+    cmp al, ah
+    jne .neq
+    inc si
+    inc di
+    dec bx
+    jmp .cmp
+.end_target:
+    cmp byte [si], 0
+    jne .neq
+    pop di
+    pop si
+    pop bx
+    pop ax
+    clc
+    ret
+.neq:
+    pop di
+    pop si
+    pop bx
+    pop ax
+    stc
+    ret
+
+; read_chunk_es: прочитать DX секторов (1..16) в ES:BX (in: EAX = LBA)
+read_chunk_es:
+    pushad
+    mov [dap_lba], eax
+    mov [dap_off], bx
+    mov ax, es
+    mov [dap_seg], ax
+    mov [dap_cnt], dx
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    mov si, dap
+    int 0x13
+    mov word [dap_seg], 0
+    jc fat_disk_fail
+    popad
+    ret
 
 fat_truncated:
     mov si, msg_fat_trunc
@@ -435,14 +1080,23 @@ name83:          times 11 db ' '
 
 kernel_path:     db "/sys/kernel.bin", 0   ; <- путь к ядру (регистр не важен)
 cfg_path:        db "/sys/display.cfg", 0  ; разрешение экрана, которое выбрали в overSettings
+str_sys:         db "sys", 0
+str_kernel_bin:  db "kernel.bin", 0
+str_display_cfg: db "display.cfg", 0
 
-msg_fat_load:    db "[ fat ] Loading /sys/kernel.bin ...", 0
-msg_fat_nopart:  db 13, 10, "[ fat ] ERROR: no FAT32 partition in MBR", 0
-msg_fat_bpb:     db 13, 10, "[ fat ] ERROR: bad FAT32 boot sector (BPB)", 0
-msg_fat_nofile:  db 13, 10, "[ fat ] ERROR: file not found: ", 0
-msg_fat_big:     db 13, 10, "[ fat ] ERROR: kernel.bin is too big (max 14 MiB)", 0
-msg_fat_trunc:   db 13, 10, "[ fat ] ERROR: kernel.bin truncated (broken FAT chain)", 0
-msg_fat_disk:    db 13, 10, "[ fat ] ERROR: disk read failed", 0
+e2_blk_sz:       dd 0
+e2_spb:          dd 0
+e2_ipg:          dd 0
+e2_bgdt_lba:     dd 0
+e2_sys_ino:      dd 0
+e2_ino_sz:       dw 128
+e2_want_name:    dw 0
+e2_ino_buf:      times 128 db 0
+
+msg_no_kernel:   db "[ boot ] ERROR: /sys/kernel.bin not found (FAT32/ext2/btrfs)", 13, 10, 0
+msg_fat_big:     db "[ boot ] ERROR: kernel.bin is too big (max 14 MiB)", 13, 10, 0
+msg_fat_trunc:   db "[ boot ] ERROR: kernel.bin truncated", 13, 10, 0
+msg_fat_disk:    db "[ boot ] ERROR: disk read failed", 13, 10, 0
 
 align 4
 dap:
