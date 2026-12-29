@@ -81,6 +81,20 @@ static void li_mkdir_parents(const char* path) {
     }
 }
 
+static uint32_t li_next_free_lba(int disk) {
+    uint8_t mbr[512] __attribute__((aligned(64)));
+    if (!blk_read(disk, 0, 1, mbr) || mbr[510] != 0x55 || mbr[511] != 0xAA) return 133120;
+    uint32_t end = 34816;
+    for (int i = 0; i < 2; i++) { // разделы 0 (stage2) и 1 (FAT32 /boot)
+        const uint8_t* e = mbr + 446 + i * 16;
+        if (!e[4]) continue;
+        uint32_t st = (uint32_t)e[8] | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
+        uint32_t sz = (uint32_t)e[12] | ((uint32_t)e[13] << 8) | ((uint32_t)e[14] << 16) | ((uint32_t)e[15] << 24);
+        if (st + sz > end) end = st + sz;
+    }
+    return (end + 2047U) & ~2047U; // выравнивание по 1 МБ
+}
+
 static int li_setup_mbr_part3(int disk, uint32_t part3_lba, uint32_t part3_secs) {
     uint8_t mbr[512] __attribute__((aligned(64)));
     if (!blk_read(disk, 0, 1, mbr)) return 0;
@@ -203,7 +217,7 @@ int live_installer_check_and_run(void) {
     flush_buffer();
     if (fs_choice == FS_EXT2 || fs_choice == FS_BTRFS) {
         blk_dev_t* bd = blk_get(disk);
-        uint32_t part3_lba = 34816; // после 1 МБ stage2 + 16 МБ FAT32 /boot
+        uint32_t part3_lba = li_next_free_lba(disk); // сразу после FAT32 /boot без перекрытия!
         uint32_t max_secs = (bd && bd->blocks > part3_lba + 4096) ? (bd->blocks - part3_lba) : 0;
         uint32_t want_secs = size_mb * 2048U;
         if (want_secs > max_secs) want_secs = max_secs;
