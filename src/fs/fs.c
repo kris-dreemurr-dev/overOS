@@ -1,5 +1,7 @@
 #include "fs.h"
 #include "fat32.h"
+#include "ext2.h"
+#include "btrfs.h"
 #include "mount.h"
 
 extern void sched_yield(void);
@@ -206,11 +208,31 @@ static const char* split_leaf(const char* p, char* dir, int max) {
 // Создание файла/каталога по пути: сами переходим в каталог-родитель, потому что
 // fat32_make_folder умеет только имя внутри текущего каталога (раньше из-за этого
 // "mkdir a/b" молча создавал мусор, а ядро обходило путь руками в user_mode.c).
+static int fs_vol_idx(int vol) { return vol < 0 ? 0 : vol; }
+
+static void fs_resolve_vol_abs(int vol, const char* rp, char* out, int max) {
+    if (vol == 0) fs_abs(rp, out, max);
+    else {
+        int i = 0;
+        while (rp[i] && i < max - 1) { out[i] = rp[i]; i++; }
+        out[i] = '\0';
+    }
+}
+
 static int fs_create_entry(const char* path, int is_dir) {
     if (!path || !path[0]) return 0;
 
     const char* rp;
     int vol = fs_route(path, &rp);
+    int vidx = fs_vol_idx(vol);
+    int fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512];
+        fs_resolve_vol_abs(vol, rp, absp, sizeof(absp));
+        if (vol < 0 && in_media(absp)) return 0;
+        if (fst == FS_EXT2) return is_dir ? ext2_make_folder(vidx, absp) : ext2_touch(vidx, absp);
+        return is_dir ? btrfs_make_folder(vidx, absp) : btrfs_touch(vidx, absp);
+    }
     if (vol != 0) {                    // на съёмный том или абсолютным путём из /media
         char dir[512];
         const char* leaf = split_leaf(rp, dir, sizeof(dir));
@@ -270,18 +292,31 @@ void fs_dir(void) {
 }
 
 void fs_go_root(void) {
-    fat32_select(0);
-    fat32_go_root();
+    if (mount_vol_fs(0) == FS_FAT32) {
+        fat32_select(0);
+        fat32_go_root();
+    }
     fs_caller_set_cwd("/");
     fs_dir_cache_set("/");
 }
 
-// cd — смена каталога ВЫЗЫВАЮЩЕГО, а не только позиции драйвера: иначе код,
-// который «заходит в папку и читает файл по имени» (модули .sys, оболочка),
-// на следующем же вызове возвращался бы обратно.
 int fs_change_dir(const char* name) {
     const char* rp;
     int vol = fs_route(name, &rp);
+    int vidx = fs_vol_idx(vol);
+    int fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char target[512];
+        fs_abs(name, target, sizeof(target));
+        char vpath[512];
+        fs_resolve_vol_abs(vol, rp, vpath, sizeof(vpath));
+        int ok = (vpath[0] == '/' && !vpath[1]) ||
+                 (fst == FS_EXT2 ? ext2_dir_exists(vidx, vpath) : btrfs_dir_exists(vidx, vpath));
+        if (!ok) return 0;
+        fs_caller_set_cwd(target);
+        fs_dir_cache_drop();
+        return 1;
+    }
     if (vol != 0) {
         // Путь уже собран целиком (s_route_buf): проверяем, что каталог есть
         char target[512];
@@ -329,6 +364,12 @@ int fs_change_dir(const char* name) {
 int fs_read_file(const char* name, void* out_buffer, uint32_t max_bytes) {
     fs_wd_set("read", name);
     const char* p; int vol = fs_route(name, &p);
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_read_file(vidx, absp, out_buffer, max_bytes)
+                                : btrfs_read_file(vidx, absp, out_buffer, max_bytes);
+    }
     fs_enter(vol);
     return fat32_read_file(p, out_buffer, max_bytes);
 }
@@ -337,6 +378,12 @@ int fs_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_wri
     fs_wd_set("write", name);
     const char* p; int vol = fs_route(name, &p);
     if (vol < 0 && in_media(p)) return 0;
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_write_file(vidx, absp, in_buffer, bytes_to_write)
+                                : btrfs_write_file(vidx, absp, in_buffer, bytes_to_write);
+    }
     fs_enter(vol);
     return fat32_write_file(p, in_buffer, bytes_to_write);
 }
@@ -346,6 +393,11 @@ int fs_remove_file(const char* name) {
     const char* p; int vol = fs_route(name, &p);
     if (vol < 0 && in_media(p)) return 0;
     if (vol > 0 && p[0] == '/' && !p[1]) return 0;               // корень тома не удаляется
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_remove_file(vidx, absp) : btrfs_remove_file(vidx, absp);
+    }
     fs_enter(vol);
     return fat32_remove_file(p);
 }
@@ -359,17 +411,30 @@ int fs_dir_exists(const char* path) {
     const char* p; int vol = fs_route(path, &p);
     if (vol < 0 && in_media(p) && !p[6]) return 1;               // /media
     if (vol > 0 && p[0] == '/' && !p[1]) return 1;               // корень тома
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_dir_exists(vidx, absp) : btrfs_dir_exists(vidx, absp);
+    }
     fs_enter(vol);
     return fat32_dir_exists(p);
 }
 
 int fs_file_exists(const char* name) {
     const char* p; int vol = fs_route(name, &p);
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_file_exists(vidx, absp) : btrfs_file_exists(vidx, absp);
+    }
     fs_enter(vol);
     return fat32_file_exists(p);
 }
 
 int fs_is_mounted(void) {
+    int fst = mount_vol_fs(0);
+    if (fst == FS_EXT2) return ext2_is_mounted(0);
+    if (fst == FS_BTRFS) return btrfs_is_mounted(0);
     return fat32_is_mounted();
 }
 
@@ -377,6 +442,15 @@ int fs_get_dir_files(const char* path, fs_file_info_t* out_list, int max_files) 
     const char* q = (path && path[0]) ? path : ".";
     const char* p;
     int vol = fs_route(q, &p);
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        int n = (fst == FS_EXT2) ? ext2_get_dir_files(vidx, absp, out_list, max_files)
+                                 : btrfs_get_dir_files(vidx, absp, out_list, max_files);
+        if (n < 0) n = 0;
+        if (vol <= 0 && in_media(absp) && !absp[6]) n += mount_media_entries(out_list + n, max_files - n);
+        return n;
+    }
     if (vol == 0) {
         fs_sync_cwd();
         return fat32_get_dir_files(path, out_list, max_files);
@@ -396,12 +470,16 @@ const char* fs_get_last_dir_name(void) {
 }
 
 void fs_get_stats(uint32_t* out_used_mb, uint32_t* out_total_mb) {
+    int fst = mount_vol_fs(0);
+    if (fst == FS_EXT2)       { ext2_get_stats(0, out_used_mb, out_total_mb); return; }
+    if (fst == FS_BTRFS)      { btrfs_get_stats(0, out_used_mb, out_total_mb); return; }
     fat32_select(0);
     fat32_get_stats(out_used_mb, out_total_mb);
 }
 // Переход драйвера в каталог по абсолютному пути (fs_lock уже взят).
 // Нужен, чтобы вернуть FAT в текущий каталог оболочки после операций, начинавшихся с корня.
 void fs_goto_abs(const char* path) {
+    if (mount_vol_fs(0) != FS_FAT32) return;
     fat32_select(0);
     fat_goto(path);
     fs_dir_cache_drop();
@@ -409,12 +487,23 @@ void fs_goto_abs(const char* path) {
 
 int fs_read_at(const char* name, uint32_t offset, void* out_buffer, uint32_t max_bytes) {
     const char* p; int vol = fs_route(name, &p);
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_read_at(vidx, absp, offset, out_buffer, max_bytes)
+                                : btrfs_read_at(vidx, absp, offset, out_buffer, max_bytes);
+    }
     fs_enter(vol);
     return fat32_read_at(p, offset, out_buffer, max_bytes);
 }
 
 uint32_t fs_file_size(const char* name) {
     const char* p; int vol = fs_route(name, &p);
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2 || fst == FS_BTRFS) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return (fst == FS_EXT2) ? ext2_file_size(vidx, absp) : btrfs_file_size(vidx, absp);
+    }
     fs_enter(vol);
     return fat32_file_size(p);
 }

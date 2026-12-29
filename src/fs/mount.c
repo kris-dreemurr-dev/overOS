@@ -15,6 +15,8 @@
 
 #include "mount.h"
 #include "fat32.h"
+#include "ext2.h"
+#include "btrfs.h"
 #include "fs.h"
 #include "../drivers/blk.h"
 #include "../drivers/usb/usb.h"
@@ -31,6 +33,7 @@ extern void fs_volume_changed(int vol);
 typedef struct {
     int      used;
     int      disk;
+    int      fs_type;           // FS_FAT32 / FS_EXT2 / FS_BTRFS
     uint32_t lba;
     uint32_t serial;
     char     name[24];          // каталог в /media
@@ -38,6 +41,11 @@ typedef struct {
 } mnt_t;
 
 static mnt_t s_mnt[FAT32_MAX_VOLS];       // [0] -- корень
+
+int mount_vol_fs(int vol) {
+    if (vol < 0 || vol >= FAT32_MAX_VOLS || !s_mnt[vol].used) return FS_FAT32;
+    return s_mnt[vol].fs_type ? s_mnt[vol].fs_type : FS_FAT32;
+}
 
 // Корень и его опознание
 static volatile int s_root_state = MOUNT_ROOT_OK;
@@ -75,18 +83,14 @@ static void console_note(const char* msg, uint32_t color) {
 }
 
 // ------------------------------------------------------- разделы
-#define FS_NONE  0
-#define FS_FAT32 1
-#define FS_EXFAT 2
-#define FS_NTFS  3
-#define FS_FAT16 4
-
 static const char* fs_name(int fs) {
     switch (fs) {
         case FS_FAT32: return "FAT32";
         case FS_EXFAT: return "exFAT";
         case FS_NTFS:  return "NTFS";
         case FS_FAT16: return "FAT16";
+        case FS_EXT2:  return "ext2";
+        case FS_BTRFS: return "btrfs";
         default:       return "неизвестная";
     }
 }
@@ -116,7 +120,11 @@ static int fs_of_sector(const uint8_t* s) {
 
 static int fs_at(int disk, uint32_t lba) {
     if (!blk_read(disk, lba, 1, s_sec)) return FS_NONE;
-    return fs_of_sector(s_sec);
+    int f = fs_of_sector(s_sec);
+    if (f != FS_NONE) return f;
+    if (ext2_probe(disk, lba)) return FS_EXT2;
+    if (btrfs_probe(disk, lba)) return FS_BTRFS;
+    return FS_NONE;
 }
 
 // GPT: заголовок в секторе 1, записи по 128 байт начиная с указанного LBA
@@ -215,38 +223,96 @@ static void make_name(int vol, char* out, int max) {
 int mount_root_state(void) { return s_root_state; }
 int mount_root_disk(void)  { return s_mnt[0].used ? s_mnt[0].disk : -1; }
 
-static void remember_root(int disk, uint32_t lba) {
+static void remember_root(int disk, uint32_t lba, int fs_type) {
     blk_dev_t* d = blk_get(disk);
     s_mnt[0].used = 1;
     s_mnt[0].disk = disk;
+    s_mnt[0].fs_type = fs_type;
     s_mnt[0].lba = lba;
-    s_mnt[0].serial = fat32_vol_serial(0);
     s_mnt[0].name[0] = '\0';
-    fat32_vol_label(0, s_mnt[0].label, sizeof(s_mnt[0].label));
-    s_root_vid = d->vid; s_root_pid = d->pid; s_root_blocks = d->blocks;
+    if (fs_type == FS_EXT2) {
+        s_mnt[0].serial = ext2_vol_serial(0);
+        ext2_vol_label(0, s_mnt[0].label, sizeof(s_mnt[0].label));
+    } else if (fs_type == FS_BTRFS) {
+        s_mnt[0].serial = btrfs_vol_serial(0);
+        btrfs_vol_label(0, s_mnt[0].label, sizeof(s_mnt[0].label));
+    } else {
+        s_mnt[0].serial = fat32_vol_serial(0);
+        fat32_vol_label(0, s_mnt[0].label, sizeof(s_mnt[0].label));
+    }
+    if (d) {
+        s_root_vid = d->vid; s_root_pid = d->pid; s_root_blocks = d->blocks;
+        d->handled = 1;
+    }
     s_root_lba = lba;
     s_root_serial = s_mnt[0].serial;
-    d->handled = 1;
+}
+
+int mount_remount_root(int disk, uint32_t lba, int fs_type) {
+    fs_lock();
+    fat32_unmount_vol(0);
+    ext2_unmount_vol(0);
+    btrfs_unmount_vol(0);
+    int ok = 0;
+    if (fs_type == FS_EXT2)       ok = ext2_mount_vol(0, disk, lba);
+    else if (fs_type == FS_BTRFS) ok = btrfs_mount_vol(0, disk, lba);
+    else                          ok = fat32_mount_vol(0, disk, lba);
+    fs_unlock();
+    if (!ok) return 0;
+    remember_root(disk, lba, fs_type);
+    s_root_state = MOUNT_ROOT_OK;
+    fs_volume_changed(0);
+    return 1;
 }
 
 int mount_root(void) {
-    int fb_disk = -1;
+    int fb_disk = -1, fb_fs = FS_FAT32;
     uint32_t fb_lba = 0;
-    // Перебираем диски в порядке появления: корень -- тот FAT32, на котором
-    // лежит ядро. Если две флешки с FAT32, вторая не станет корнем по ошибке.
+    // Перебираем диски в порядке появления:
+    // 1) если есть ext2/btrfs с /etc/passwd или /etc/oobe (установленная ОС), монтируем её корнем;
+    // 2) иначе ищем FAT32 с /sys/KERNEL.BIN (классический режим / Live-флешка).
     for (int pass = 0; pass < BLK_MAX; pass++) {
         int disk = -1;
         uint32_t best = 0xFFFFFFFF;
-        for (int i = 0; i < BLK_MAX; i++) {       // pass-й по возрасту диск
+        for (int i = 0; i < BLK_MAX; i++) {
             blk_dev_t* d = blk_get(i);
             if (!d || d->gone || d->handled) continue;
             if (d->seq < best) { best = d->seq; disk = i; }
         }
         if (disk < 0) break;
-        blk_get(disk)->handled = 2;               // временно: чтобы взять следующий
+        blk_get(disk)->handled = 2;
 
         part_t parts[PART_MAX];
         int n = part_scan(disk, parts, PART_MAX);
+        // Сначала проверяем ext2 / btrfs корневые разделы
+        for (int k = 0; k < n; k++) {
+            if (parts[k].fs == FS_EXT2) {
+                fs_lock();
+                int ok = ext2_mount_vol(0, disk, parts[k].lba);
+                int has_os = ok && (ext2_dir_exists(0, "/etc") || ext2_dir_exists(0, "/cmd"));
+                fs_unlock();
+                if (has_os) {
+                    remember_root(disk, parts[k].lba, FS_EXT2);
+                    for (int i = 0; i < BLK_MAX; i++) { blk_dev_t* d = blk_get(i); if (d && d->handled == 2) d->handled = 0; }
+                    fs_volume_changed(0);
+                    return 1;
+                }
+                fs_lock(); ext2_unmount_vol(0); fs_unlock();
+            } else if (parts[k].fs == FS_BTRFS) {
+                fs_lock();
+                int ok = btrfs_mount_vol(0, disk, parts[k].lba);
+                int has_os = ok && (btrfs_dir_exists(0, "/etc") || btrfs_dir_exists(0, "/cmd"));
+                fs_unlock();
+                if (has_os) {
+                    remember_root(disk, parts[k].lba, FS_BTRFS);
+                    for (int i = 0; i < BLK_MAX; i++) { blk_dev_t* d = blk_get(i); if (d && d->handled == 2) d->handled = 0; }
+                    fs_volume_changed(0);
+                    return 1;
+                }
+                fs_lock(); btrfs_unmount_vol(0); fs_unlock();
+            }
+        }
+        // Затем проверяем FAT32 с /sys/KERNEL.BIN
         for (int k = 0; k < n; k++) {
             if (parts[k].fs != FS_FAT32) continue;
             fs_lock();
@@ -254,23 +320,21 @@ int mount_root(void) {
             int has_kernel = ok && fat32_file_exists("/sys/KERNEL.BIN");
             fs_unlock();
             if (has_kernel) {
-                remember_root(disk, parts[k].lba);
+                remember_root(disk, parts[k].lba, FS_FAT32);
                 for (int i = 0; i < BLK_MAX; i++) { blk_dev_t* d = blk_get(i); if (d && d->handled == 2) d->handled = 0; }
                 fs_volume_changed(0);
                 return 1;
             }
-            if (ok && fb_disk < 0) { fb_disk = disk; fb_lba = parts[k].lba; }
+            if (ok && fb_disk < 0) { fb_disk = disk; fb_lba = parts[k].lba; fb_fs = FS_FAT32; }
         }
     }
     for (int i = 0; i < BLK_MAX; i++) { blk_dev_t* d = blk_get(i); if (d && d->handled == 2) d->handled = 0; }
 
-    // Ядра нигде нет (так бывает с тестовым образом) -- корнем становится
-    // первый найденный FAT32, как и раньше
     if (fb_disk >= 0) {
         fs_lock();
         int ok = fat32_mount_vol(0, fb_disk, fb_lba);
         fs_unlock();
-        if (ok) { remember_root(fb_disk, fb_lba); fs_volume_changed(0); return 1; }
+        if (ok) { remember_root(fb_disk, fb_lba, fb_fs); fs_volume_changed(0); return 1; }
     }
     fs_lock();
     fat32_unmount_vol(0);
@@ -338,18 +402,33 @@ static void attach_disk(int disk) {
     int n = part_scan(disk, parts, PART_MAX);
     int mounted = 0, first_vol = -1, unsupported = FS_NONE;
     for (int k = 0; k < n; k++) {
-        if (parts[k].fs != FS_FAT32) { if (parts[k].fs != FS_NONE) unsupported = parts[k].fs; continue; }
+        if (parts[k].fs != FS_FAT32 && parts[k].fs != FS_EXT2 && parts[k].fs != FS_BTRFS) {
+            if (parts[k].fs != FS_NONE) unsupported = parts[k].fs;
+            continue;
+        }
         int vol = -1;
         for (int v = 1; v < FAT32_MAX_VOLS; v++) if (!s_mnt[v].used) { vol = v; break; }
         if (vol < 0) break;
         fs_lock();
-        int ok = fat32_mount_vol(vol, disk, parts[k].lba);
+        int ok = 0;
+        if (parts[k].fs == FS_EXT2)       ok = ext2_mount_vol(vol, disk, parts[k].lba);
+        else if (parts[k].fs == FS_BTRFS) ok = btrfs_mount_vol(vol, disk, parts[k].lba);
+        else                              ok = fat32_mount_vol(vol, disk, parts[k].lba);
         if (ok) {
             s_mnt[vol].used = 1;
             s_mnt[vol].disk = disk;
+            s_mnt[vol].fs_type = parts[k].fs;
             s_mnt[vol].lba = parts[k].lba;
-            s_mnt[vol].serial = fat32_vol_serial(vol);
-            fat32_vol_label(vol, s_mnt[vol].label, sizeof(s_mnt[vol].label));
+            if (parts[k].fs == FS_EXT2) {
+                s_mnt[vol].serial = ext2_vol_serial(vol);
+                ext2_vol_label(vol, s_mnt[vol].label, sizeof(s_mnt[vol].label));
+            } else if (parts[k].fs == FS_BTRFS) {
+                s_mnt[vol].serial = btrfs_vol_serial(vol);
+                btrfs_vol_label(vol, s_mnt[vol].label, sizeof(s_mnt[vol].label));
+            } else {
+                s_mnt[vol].serial = fat32_vol_serial(vol);
+                fat32_vol_label(vol, s_mnt[vol].label, sizeof(s_mnt[vol].label));
+            }
             make_name(vol, s_mnt[vol].name, sizeof(s_mnt[vol].name));
         }
         fat32_select(0);
@@ -402,7 +481,9 @@ static void detach_disk(int disk, int ejected) {
     for (int v = 1; v < FAT32_MAX_VOLS; v++) {
         if (!s_mnt[v].used || s_mnt[v].disk != disk) continue;
         if (!had) s_copy(label, s_mnt[v].label[0] ? s_mnt[v].label : s_mnt[v].name, sizeof(label));
-        fat32_unmount_vol(v);
+        if (s_mnt[v].fs_type == FS_EXT2)       ext2_unmount_vol(v);
+        else if (s_mnt[v].fs_type == FS_BTRFS) btrfs_unmount_vol(v);
+        else                                   fat32_unmount_vol(v);
         s_mnt[v].used = 0;
         had = 1;
     }

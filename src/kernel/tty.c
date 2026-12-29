@@ -1,4 +1,5 @@
 #include "tty.h"
+#include "live_installer.h"
 #include "contheme.h"
 #include "sched.h"
 #include "../memory/pmm.h"
@@ -249,6 +250,11 @@ static void tty_shell_loop(void) {
 
 void tty1_task_entry(void) {
     clear_screen(0x000000);
+
+    // Режим 1 (Live RAM Installer): если на флешке есть /etc/live_installer,
+    // копируем образ в ОЗУ, форматируем выбранную ФС (FAT32/ext2/btrfs),
+    // распаковываем выбранные пакеты и переходим к OOBE.
+    live_installer_check_and_run();
 
     users_init();                 // /etc/passwd, /etc/shadow, /etc/group, /etc/perms
     check_and_run_autostart();    // desktop стартует от root и сам показывает окно входа

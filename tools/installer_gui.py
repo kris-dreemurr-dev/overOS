@@ -165,7 +165,8 @@ def run_install_wizard():
     # Состояние настроек
     wiz_config = {
         "target_disk": None,
-        "size_mb": 512,
+        "boot_mode": "installer", # installer | oobe | ready
+        "size_mb": 1024,
         "with_doom": True,
         "with_quake": True,
         "modules": {m: True for m in avail_modules},
@@ -175,30 +176,40 @@ def run_install_wizard():
     step = 1
     while True:
         # -------------------------------------------------------------
-        # ШАГ 1: Приветствие
+        # ШАГ 1: Выбор режима загрузки на USB-флешке (3 режима)
         # -------------------------------------------------------------
         if step == 1:
-            welcome_lines = [
-                f"{FG_WHITE}Здравствуйте! Вас приветствует мастер установки {FG_CYAN}overOS v{os_ver}{FG_WHITE}.",
-                "",
-                "Данная программа в пошаговом режиме подготовит загрузочный накопитель,",
-                "соберет ядро и модули, а также настроит состав программ дистрибутива.",
-                "",
-                "Этапы установки:",
-                "  1. Выбор целевого USB-накопителя",
-                "  2. Ввод точного размера накопителя (в МБ) с проверкой ограничений",
-                "  3. Поэлементный выбор модулей (.SYS) и программ (.PRG)",
-                "  4. Проверка итоговой сводки параметров с возможностью возврата",
-                "  5. Компиляция и запись на USB-диск",
-                "",
-                "-------------------------------------------------------------------------------",
-                "  • Чтобы начать установку, нажмите ENTER.",
-                "  • Для выхода в главное меню нажмите F3."
+            modes = [
+                ("installer", "1. Live-установщик в ОЗУ (FAT32 -> RAM -> выбор ext2/btrfs/FAT32 + пакеты -> OOBE)"),
+                ("oobe",      "2. Только первоначальная настройка (OOBE при первом запуске)"),
+                ("ready",     "3. Чистая готовая ОС (Europe/Moscow, пользователь admin, пароль 123)"),
             ]
-            render_frame(f"Мастер установки overOS v{os_ver} — Приветствие (Шаг 1 из 4)", welcome_lines, "ENTER=Далее   F3=Отмена")
-            k = get_key()
-            if k == 'ENTER': step = 2
-            elif k in ('F3', 'ESC', 'q'): return
+            mcur = [m[0] for m in modes].index(wiz_config["boot_mode"])
+            while True:
+                welcome_lines = [
+                    f"{FG_WHITE}Мастер записи {FG_CYAN}overOS v{os_ver}{FG_WHITE} на USB-накопитель.",
+                    "",
+                    f"{FG_YELLOW}Выберите режим загрузки создаваемого образа:{FG_WHITE}",
+                    "",
+                ]
+                for idx, (_, desc) in enumerate(modes):
+                    prefix = f"{FG_GREEN} >> " if idx == mcur else f"{FG_WHITE}    "
+                    welcome_lines.append(f"{prefix}{desc}{FG_WHITE}")
+                welcome_lines += [
+                    "",
+                    "-------------------------------------------------------------------------------",
+                    "  • Стрелки ВВЕРХ/ВНИЗ — выбор режима, ENTER — продолжить.",
+                    "  • F3 — выход в главное меню."
+                ]
+                render_frame(f"Мастер установки overOS v{os_ver} — Режим загрузки", welcome_lines, "UP/DOWN=Выбор   ENTER=Далее   F3=Отмена")
+                k = get_key()
+                if k == 'UP': mcur = (mcur - 1) % len(modes)
+                elif k == 'DOWN': mcur = (mcur + 1) % len(modes)
+                elif k == 'ENTER':
+                    wiz_config["boot_mode"] = modes[mcur][0]
+                    step = 2
+                    break
+                elif k in ('F3', 'ESC', 'q'): return
 
         # -------------------------------------------------------------
         # ШАГ 2: Выбор целевой флешки
@@ -533,6 +544,7 @@ def execute_build_and_flash(cfg, os_ver, sel_mods, sel_progs):
 
     cmd = make_cmd(
         "all",
+        f"BOOT_MODE={cfg.get('boot_mode', 'oobe')}",
         f"PART_SIZE_MB={cfg['size_mb']}",
         f"WITH_DOOM={1 if cfg['with_doom'] else 0}",
         f"WITH_QUAKE={1 if cfg['with_quake'] else 0}",

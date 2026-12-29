@@ -16,11 +16,22 @@
 #define MOUNT_ROOT_LOST     1
 #define MOUNT_ROOT_FOREIGN  2      // больше не возникает: чужая флешка просто монтируется в /media
 
-// Загрузка: найти среди дисков корень (FAT32 с /sys/KERNEL.BIN) и смонтировать
+// Типы файловых систем (используются в mount.c, fs.c и live_installer.c)
+#define FS_NONE  0
+#define FS_FAT32 1
+#define FS_EXFAT 2
+#define FS_NTFS  3
+#define FS_FAT16 4
+#define FS_EXT2  5
+#define FS_BTRFS 6
+
+// Загрузка: найти среди дисков корень (ext2/btrfs или FAT32) и смонтировать
 // его томом 0. 1 -- нашёлся.
 int  mount_root(void);
 int  mount_root_state(void);
 int  mount_root_disk(void);
+int  mount_vol_fs(int vol);
+int  mount_remount_root(int disk, uint32_t lba, int fs_type);
 
 // Поток storaged: опрос USB, подключение и снятие томов, сторож корня
 void mount_start(void);

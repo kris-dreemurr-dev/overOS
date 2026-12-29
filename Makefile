@@ -39,13 +39,23 @@ IMAGE_ASSETS := $(wildcard $(SRC_DIR)/files/icons/*.svg $(SRC_DIR)/files/image/*
                         $(SRC_DIR)/files/sound/*.wav $(SRC_DIR)/files/sound/*.mp3 \
                         $(SRC_DIR)/files/video/*.mp4)
 PART_SIZE_MB    ?= 1024
+# Режим загрузки на USB-флешке:
+#   installer — Live-установщик в ОЗУ (копирует sysroot.ovr в RAM, выбор ФС FAT32/ext2/btrfs, размера и пакетов -> OOBE)
+#   oobe      — только первоначальная настройка (OOBE)
+#   ready     — чистая готовая ОС (Europe/Moscow, пользователь admin, пароль 123)
+BOOT_MODE       ?= oobe
 INSTALL_MODULES ?= $(MODULES)
 INSTALL_PROGS   ?= $(filter-out sh login,$(patsubst $(PROG_DIR)/%.c,%,$(PROG_SRCS)))
 WITH_DOOM       ?= 1
 WITH_QUAKE      ?= 1
 ROOT_PASS       ?=
+ifeq ($(BOOT_MODE),ready)
+OS_USER         ?= admin
+OS_PASS         ?= 123
+else
 OS_USER         ?=
 OS_PASS         ?=
+endif
 
 compile-commands:
 	@python3 tools/gen_compile_commands.py
@@ -56,7 +66,7 @@ ACCOUNTS_STAMP := $(BUILD_DIR)/.accounts
 
 $(ACCOUNTS_STAMP): FORCE
 	@mkdir -p $(BUILD_DIR)
-	@printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$(ROOT_PASS)" "$(OS_USER)" "$(OS_PASS)" \
+	@printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$(BOOT_MODE)" "$(ROOT_PASS)" "$(OS_USER)" "$(OS_PASS)" \
 	    "$(PART_SIZE_MB)" "$(WITH_DOOM)" "$(WITH_QUAKE)" "$(WITH_DESKTOP)" \
 	    "$(INSTALL_MODULES)" "$(INSTALL_PROGS)" > $@.tmp
 	@cmp -s $@.tmp $@ 2>/dev/null || mv $@.tmp $@
@@ -192,9 +202,12 @@ C_SRC   := $(SRC_DIR)/kernel/kernel.c \
            $(SRC_DIR)/drivers/usb/hid.c \
            $(SRC_DIR)/fs/fat32.c \
            $(SRC_DIR)/fs/mount.c \
+           $(SRC_DIR)/fs/ext2.c \
+           $(SRC_DIR)/fs/btrfs.c \
            $(SRC_DIR)/fs/vfs.c \
            $(SRC_DIR)/fs/devfs.c \
-           $(SRC_DIR)/fs/fs.c
+           $(SRC_DIR)/fs/fs.c \
+           $(SRC_DIR)/kernel/live_installer.c
 
 OBJS    := $(BUILD_DIR)/entry_kernel.o \
            $(BUILD_DIR)/switch.o \
@@ -569,6 +582,24 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	    if [ -f "$(SRC_DIR)/posix_apps/overgram/overgram.elf" ]; then \
 	        mcopy -i $@ $(SRC_DIR)/posix_apps/overgram/overgram.elf ::desprogs/overgram.elf; \
 	        mcopy -i $@ $(SRC_DIR)/posix_apps/overgram/overgram.elf ::cmd/bin/overgram.elf; \
+	    fi; \
+	    if [ "$(BOOT_MODE)" = "installer" ]; then \
+	        echo ">>> Режим BOOT_MODE=installer: пакуем Live RAM пакет /install/sysroot.ovr..."; \
+	        rm -rf $(BUILD_DIR)/live_stage; \
+	        mkdir -p $(BUILD_DIR)/live_stage/etc $(BUILD_DIR)/live_stage/sys $(BUILD_DIR)/live_stage/drivers $(BUILD_DIR)/live_stage/desprogs $(BUILD_DIR)/live_stage/cmd/bin $(BUILD_DIR)/live_stage/programs/DOOM; \
+	        cp -f $(BUILD_DIR)/etc/* $(BUILD_DIR)/live_stage/etc/ 2>/dev/null || true; \
+	        printf "0\n" > $(BUILD_DIR)/live_stage/etc/oobe; \
+	        cp -f $(BUILD_DIR)/login.prg $(BUILD_DIR)/sh.prg $(BUILD_DIR)/live_stage/sys/ 2>/dev/null || true; \
+	        cp -f $(NET_DRV_BIN) $(AUDIO_DRV_BIN) $(BUILD_DIR)/live_stage/drivers/ 2>/dev/null || true; \
+	        cp -f $(DESKTOP_PRG) $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVTERM_PRG) $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
+	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/cmd/bin/ 2>/dev/null || true; \
+	        cp -f $(DOOM_PRG) $(BUILD_DIR)/live_stage/programs/DOOM/ 2>/dev/null || true; \
+	        python3 tools/mk_installer_bundle.py $(BUILD_DIR)/live_stage $(BUILD_DIR)/sysroot.ovr; \
+	        mmd -i $@ ::install 2>/dev/null || true; \
+	        printf "1\n" > $(BUILD_DIR)/live_installer.flag; \
+	        mcopy -i $@ $(BUILD_DIR)/live_installer.flag ::etc/live_installer; \
+	        mcopy -i $@ $(BUILD_DIR)/sysroot.ovr ::install/sysroot.ovr; \
 	    fi; \
 	    if [ -f "$(OVCRAFT_PRG)" ] && [ -f "$(OVCRAFT_LL)" ]; then \
 	        mmd -i $@ ::desprogs/overCraft; \
