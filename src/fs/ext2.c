@@ -4,7 +4,11 @@
 // =============================================================================
 
 #include "ext2.h"
+#include "fs.h"
 #include "../drivers/blk.h"
+
+static void (*s_ext2_prog_cb)(uint32_t pct) = 0;
+void ext2_set_progress_cb(void (*cb)(uint32_t pct)) { s_ext2_prog_cb = cb; }
 
 #define EXT2_ROOT_INO   2
 #define EXT2_S_IFMT     0xF000
@@ -226,6 +230,40 @@ static uint32_t e2_get_file_blk(const ext2_vol_t* v, const ext2_inode_t* ino, ui
         if (!e2_read_blk(v, l1, s_ind_buf)) return 0;
         return ((const uint32_t*)s_ind_buf)[fblk % ptrs];
     }
+    return 0;
+}
+
+// Быстрое пакетное выделение до max_run смежных блоков (до 32 КБ за 1 проход)
+// для ускорения записи крупных файлов (OVERWEB.PRG, DOOM и т.п.) на USB-флешку.
+static uint32_t e2_alloc_run(ext2_vol_t* v, uint32_t max_run, uint32_t* out_count) {
+    if (max_run < 1) max_run = 1;
+    for (uint32_t g = 0; g < v->groups_count; g++) {
+        ext2_bgd_t bgd;
+        if (!e2_read_bgd(v, g, &bgd) || bgd.bg_free_blocks_count == 0) continue;
+        if (!e2_read_blk(v, bgd.bg_block_bitmap, s_bm_buf)) continue;
+        uint32_t max_b = v->blocks_per_group;
+        if (g == v->groups_count - 1) {
+            uint32_t rem = v->blocks_count - g * v->blocks_per_group;
+            if (rem < max_b) max_b = rem;
+        }
+        for (uint32_t i = 0; i < max_b; i++) {
+            if (!(s_bm_buf[i >> 3] & (1U << (i & 7)))) {
+                uint32_t got = 0;
+                while (got < max_run && (i + got) < max_b &&
+                       !(s_bm_buf[(i + got) >> 3] & (1U << ((i + got) & 7)))) {
+                    s_bm_buf[(i + got) >> 3] |= (uint8_t)(1U << ((i + got) & 7));
+                    got++;
+                }
+                e2_write_blk(v, bgd.bg_block_bitmap, s_bm_buf);
+                bgd.bg_free_blocks_count = (uint16_t)(bgd.bg_free_blocks_count - got);
+                e2_write_bgd(v, g, &bgd);
+                if (v->free_blocks >= got) v->free_blocks -= got; else v->free_blocks = 0;
+                *out_count = got;
+                return v->first_data_block + g * v->blocks_per_group + i;
+            }
+        }
+    }
+    *out_count = 0;
     return 0;
 }
 
@@ -696,21 +734,39 @@ int ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t le
     e2_truncate_inode(v, &ino);
     const uint8_t* src = (const uint8_t*)data;
     uint32_t done = 0, fblk = 0;
+    static uint8_t s_run_buf[32768] __attribute__((aligned(64)));
+    uint32_t max_run = (v->block_size > 0) ? (sizeof(s_run_buf) / v->block_size) : 1;
+    if (max_run < 1) max_run = 1;
     while (done < len) {
-        uint32_t pblk = e2_alloc_block(v);
-        if (!pblk) break;
-        if (!e2_set_file_blk(v, &ino, fblk, pblk)) break;
-        ino.i_blocks += v->sec_per_blk;
-        uint32_t chunk = len - done;
-        if (chunk > v->block_size) chunk = v->block_size;
-        e2_zero(s_blk_buf, v->block_size);
-        e2_copy(s_blk_buf, src + done, chunk);
-        if (!e2_write_blk(v, pblk, s_blk_buf)) break;
-        done += chunk;
-        fblk++;
+        fs_lock_touch(); // не даём watchdog сработать на длинной записи по USB
+        uint32_t rem_blks = (len - done + v->block_size - 1) / v->block_size;
+        uint32_t want = rem_blks > max_run ? max_run : rem_blks;
+        uint32_t got = 0;
+        uint32_t first_pblk = e2_alloc_run(v, want, &got);
+        if (!first_pblk || !got) break;
+
+        uint32_t run_bytes = got * v->block_size;
+        uint32_t copy_bytes = len - done;
+        if (copy_bytes > run_bytes) copy_bytes = run_bytes;
+        e2_copy(s_run_buf, src + done, copy_bytes);
+        if (copy_bytes < run_bytes) e2_zero(s_run_buf + copy_bytes, run_bytes - copy_bytes);
+
+        uint32_t lba = v->part_lba + first_pblk * v->sec_per_blk;
+        if (!blk_write(v->disk, lba, got * v->sec_per_blk, s_run_buf)) break;
+
+        int map_ok = 1;
+        for (uint32_t k = 0; k < got; k++) {
+            if (!e2_set_file_blk(v, &ino, fblk + k, first_pblk + k)) { map_ok = 0; break; }
+            ino.i_blocks += v->sec_per_blk;
+        }
+        if (!map_ok) break;
+        done += copy_bytes;
+        fblk += got;
     }
+    e2_sync_sb_counts(v);
     ino.i_size = done;
     e2_write_inode(v, ino_n, &ino);
+    fs_lock_touch();
     return (done == len);
 }
 
@@ -890,6 +946,8 @@ int ext2_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char*
 
         total_free_blks += fblks;
         total_free_inos += finos;
+        fs_lock_touch();
+        if (s_ext2_prog_cb) s_ext2_prog_cb(((g + 1) * 100U) / ngroups);
     }
 
     // Пишем BGDT в блок 1

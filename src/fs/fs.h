@@ -44,5 +44,6 @@ uint32_t fs_file_size(const char* name);
 // (например fs_go_root + цепочка fs_change_dir при переключении TTY).
 void fs_lock(void);
 void fs_unlock(void);
+void fs_lock_touch(void);
 
 #endif

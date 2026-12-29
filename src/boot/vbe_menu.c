@@ -400,7 +400,6 @@ void menu_main(void)
     for (uint16_t i = 0; i < sizeof *bv; i++)
         z[i] = 0;
 
-    tty_str("[ c ] Scanning VBE profiles...\r\n");
     probe_modes();
     if (mode_max == NO_MODE)
         halt_msg("\r\n[ c ] ERROR: no 32-bit linear-framebuffer video mode");
@@ -409,24 +408,16 @@ void menu_main(void)
     uint16_t mode = auto_mode();
 
     if (bios_vbe(0x4F01, 0, mode, MODE_INFO_BUF) == VBE_OK) {
-        tty_str("[ c ] Video mode ");
-        tty_dec(MODE_INFO_BUF->width);
-        tty_str("x");
-        tty_dec(MODE_INFO_BUF->height);
-        tty_str(bv->source == BV_SRC_CONFIG ? " (display.cfg)" :
-                bv->source == BV_SRC_EDID   ? " (monitor EDID)" : " (auto)");
-        tty_str(". Press any key for the mode menu...\r\n");
         for (uint8_t i = 0; i < ITEMS; i++)             /* в меню курсор сразу на нём */
             if (res_mode[i] == mode)
                 selected = i;
     }
-    if (want_menu || wait_for_key()) {
+    if (want_menu) {
         mode = run_menu();
         bv->source = BV_SRC_MENU;
     }
 
     bios_clear_screen();
-    tty_str("\r\n\r\nBooting overOS...\r\n");
 
     /* ядро ждёт ModeInfoBlock выбранного режима по адресу 0x8000 */
     if (bios_vbe(0x4F01, 0, mode, MODE_INFO_BUF) != VBE_OK)

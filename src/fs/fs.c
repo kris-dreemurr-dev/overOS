@@ -40,6 +40,10 @@ void fs_unlock(void) {
     __sync_lock_release(&g_fs_lock);
 }
 
+void fs_lock_touch(void) {
+    if (g_fs_lock_since) g_fs_lock_since = timer_ticks ? timer_ticks : 1;
+}
+
 
 // ----------------------------------------------------------------------------
 // Текущий каталог — у каждого свой

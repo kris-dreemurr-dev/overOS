@@ -120,6 +120,10 @@ static void li_header(int disk, uint32_t disk_mb, uint32_t bundle_mb) {
     kputs(" МБ (автономно)\n\n", 0x55FF55);
 }
 
+static void li_fmt_progress(uint32_t pct) {
+    li_print_bar("Format  ", pct);
+}
+
 static void li_mkdir_parents(const char* path) {
     char tmp[512];
     int n = 0;
@@ -318,9 +322,12 @@ int live_installer_check_and_run(void) {
             flush_buffer();
             return 0;
         }
+        ext2_set_progress_cb(li_fmt_progress);
         int fmt_ok = (fs_choice == FS_EXT2)
             ? ext2_format(disk, part_lba, want_secs, "OVEROS_EXT2")
             : btrfs_format(disk, part_lba, want_secs, "OVEROS_BTRFS");
+        ext2_set_progress_cb(0);
+        if (fs_choice == FS_EXT2) kputs("\n", 0xFFFFFF);
         if (!fmt_ok) {
             kputs("[ERROR] Ошибка форматирования раздела!\n", 0xFF5555);
             flush_buffer();

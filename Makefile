@@ -471,6 +471,7 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	        mcopy -i $@ $(BUILD_DIR)/kernel.bin ::sys/KERNEL.BIN; \
 	        mcopy -i $@ $(BUILD_DIR)/login.prg ::sys/login.prg; \
 	        mcopy -i $@ $(BUILD_DIR)/sh.prg ::sys/sh.prg; \
+	        if [ -f "$(SRC_DIR)/files/image/logo.bmp" ]; then mcopy -i $@ $(SRC_DIR)/files/image/logo.bmp ::sys/logo.bmp; fi; \
 	        printf "auto\n" > $(BUILD_DIR)/display.cfg; mcopy -i $@ $(BUILD_DIR)/display.cfg ::sys/display.cfg; \
 	        rm -rf $(BUILD_DIR)/live_stage; \
 	        mkdir -p $(BUILD_DIR)/live_stage/etc $(BUILD_DIR)/live_stage/sys/fonts $(BUILD_DIR)/live_stage/sys/icons \
