@@ -252,6 +252,31 @@ static void li_fmt_progress(uint32_t pct) {
     xp_draw_progress(0, 0, 0, pct, "Форматирование: ext2", 0);
 }
 
+static uint64_t    s_cp_base = 0;
+static uint64_t    s_cp_total = 1;
+static const char* s_cp_name = "";
+static uint32_t    s_cp_flen = 0;
+
+static void li_copy_file_progress(uint32_t done_bytes) {
+    uint64_t cur = s_cp_base + done_bytes;
+    uint32_t pct = (uint32_t)((cur * 100ULL) / s_cp_total);
+    char st[72];
+    st[0] = '\0';
+    xp_cat(st, sizeof(st), "Копирование: ");
+    xp_cat(st, sizeof(st), s_cp_name);
+    if (s_cp_flen >= 2 * 1024 * 1024) {
+        char nb[16];
+        xp_cat(st, sizeof(st), " (");
+        xp_u32_str(done_bytes / (1024 * 1024), nb);
+        xp_cat(st, sizeof(st), nb);
+        xp_cat(st, sizeof(st), "/");
+        xp_u32_str(s_cp_flen / (1024 * 1024), nb);
+        xp_cat(st, sizeof(st), nb);
+        xp_cat(st, sizeof(st), " МБ)");
+    }
+    xp_draw_progress(0, 0, 0, pct, st, 0);
+}
+
 static void li_mkdir_parents(const char* path) {
     char tmp[512];
     int n = 0;
@@ -549,15 +574,30 @@ int live_installer_check_and_run(void) {
         fs_unlock();
     }
 
-    // 4. Распаковка файлов из ОЗУ с жёлтым XP прогресс-баром и именем файла в нижней панели
+    // 4. Распаковка файлов из ОЗУ с жёлтым XP прогресс-баром по байтам (живой МБ-счётчик на крупных файлах)
     if (ram_buf && bundle_sz >= sizeof(ovr_hdr_t)) {
         const ovr_hdr_t* hdr = (const ovr_hdr_t*)ram_buf;
         if (hdr->magic[0] == 'O' && hdr->magic[1] == 'V' && hdr->magic[2] == 'R' && hdr->magic[3] == '1') {
-            uint32_t pos = sizeof(ovr_hdr_t);
             uint32_t total = hdr->entry_count;
+            // Предподсчёт общего объёма выбранных файлов в байтах
+            uint64_t total_bytes = 0;
+            uint32_t scan_pos = sizeof(ovr_hdr_t);
+            for (uint32_t i = 0; i < total && scan_pos + sizeof(ovr_rec_t) <= bundle_sz; i++) {
+                const ovr_rec_t* rec = (const ovr_rec_t*)(ram_buf + scan_pos);
+                scan_pos += sizeof(ovr_rec_t);
+                if (scan_pos + rec->path_len + rec->data_len > bundle_sz) break;
+                if ((rec->pkg_mask & pkgs) && !rec->is_dir) total_bytes += rec->data_len;
+                scan_pos += rec->path_len + rec->data_len;
+            }
+            if (total_bytes == 0) total_bytes = 1;
+            s_cp_total = total_bytes;
+            s_cp_base  = 0;
+
+            uint32_t pos = sizeof(ovr_hdr_t);
             xp_draw_progress("Пожалуйста, подождите, пока программа установки копирует файлы",
-                             "в папки установки overOS. Это может занять несколько секунд.",
+                             "в папки установки overOS. Это может занять несколько минут.",
                              "Копирование файлов системы...", 0, "Копирование...", 1);
+            ext2_set_write_progress_cb(li_copy_file_progress);
             for (uint32_t i = 0; i < total && pos + sizeof(ovr_rec_t) <= bundle_sz; i++) {
                 const ovr_rec_t* rec = (const ovr_rec_t*)(ram_buf + pos);
                 pos += sizeof(ovr_rec_t);
@@ -571,16 +611,12 @@ int live_installer_check_and_run(void) {
 
                 if ((rec->pkg_mask & pkgs) == 0) continue;
 
-                // Выделяем короткое имя файла для правой части нижней панели (как "Copying: pagsp.dll")
                 const char* base = path;
                 for (const char* q = path; *q; q++) if (*q == '/') base = q + 1;
-                char st[64];
-                st[0] = '\0';
-                xp_cat(st, sizeof(st), "Копирование: ");
-                xp_cat(st, sizeof(st), base);
+                s_cp_name = base;
+                s_cp_flen = rec->is_dir ? 0 : rec->data_len;
 
-                uint32_t pct = (uint32_t)(((uint64_t)(i + 1) * 100ULL) / total);
-                xp_draw_progress(0, 0, 0, pct, st, 0);
+                li_copy_file_progress(0);
 
                 fs_lock();
                 if (rec->is_dir) {
@@ -591,7 +627,12 @@ int live_installer_check_and_run(void) {
                     fs_write_file(path, fdata, rec->data_len);
                 }
                 fs_unlock();
+                if (!rec->is_dir) {
+                    s_cp_base += rec->data_len;
+                    li_copy_file_progress(0);
+                }
             }
+            ext2_set_write_progress_cb(0);
         }
     }
 

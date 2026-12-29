@@ -34,5 +34,6 @@ void     ext2_get_stats(int vol, uint32_t* out_used_mb, uint32_t* out_total_mb);
 // Форматирование раздела в Linux-совместимую ext2 (блоки 4096 байт)
 int      ext2_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char* label);
 void     ext2_set_progress_cb(void (*cb)(uint32_t pct));
+void     ext2_set_write_progress_cb(void (*cb)(uint32_t done_bytes));
 
 #endif

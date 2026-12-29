@@ -8,7 +8,9 @@
 #include "../drivers/blk.h"
 
 static void (*s_ext2_prog_cb)(uint32_t pct) = 0;
+static void (*s_ext2_wr_cb)(uint32_t done_bytes) = 0;
 void ext2_set_progress_cb(void (*cb)(uint32_t pct)) { s_ext2_prog_cb = cb; }
+void ext2_set_write_progress_cb(void (*cb)(uint32_t done_bytes)) { s_ext2_wr_cb = cb; }
 
 #define EXT2_ROOT_INO   2
 #define EXT2_S_IFMT     0xF000
@@ -798,6 +800,7 @@ int ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t le
     static uint8_t s_run_buf[32768] __attribute__((aligned(64)));
     uint32_t max_run = (v->block_size > 0) ? (sizeof(s_run_buf) / v->block_size) : 1;
     if (max_run < 1) max_run = 1;
+    uint32_t last_cb = 0;
     while (done < len) {
         fs_lock_touch(); // не даём watchdog сработать на длинной записи по USB
         uint32_t rem_blks = (len - done + v->block_size - 1) / v->block_size;
@@ -819,6 +822,10 @@ int ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t le
         ino.i_blocks += got * v->sec_per_blk;
         done += copy_bytes;
         fblk += got;
+        if (s_ext2_wr_cb && (done - last_cb >= 524288U || done == len)) {
+            last_cb = done;
+            s_ext2_wr_cb(done);
+        }
     }
     e2_sync_sb_counts(v);
     ino.i_size = done;
