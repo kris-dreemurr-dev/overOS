@@ -67,4 +67,9 @@ uint64_t vmm_unmap_page_take(uint64_t* phys_pml4, uint64_t virt_addr);
 // Снять диапазон страниц, TLB рабочих ядер — один раз; сколько снято
 uint32_t vmm_unmap_range(uint64_t* phys_pml4, uint64_t va, uint32_t pages);
 
+// Stage 1: проверка наличия PTE, изменение прав (mprotect) и снятие+освобождение (munmap)
+int      vmm_page_present(uint64_t* phys_pml4, uint64_t va);
+int      vmm_protect_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages, uint32_t prot);
+uint64_t vmm_unmap_free_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages);
+
 #endif

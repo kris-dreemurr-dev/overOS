@@ -449,11 +449,11 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
         }
 
         // Определяем реальный HOME текущего пользователя (по uid из /etc/passwd, а не зашитый /home/admin!)
+        // ВАЖНО: здесь мы уже держим fs_lock() и находимся под cli + proc_pml4, поэтому
+        // повторный fs_lock() вызывал рекурсивный дедлок! Каталог создадим ниже после fs_unlock().
         char home_dir[96];
         home_dir[0] = '\0';
         {
-            extern int fs_dir_exists(const char* path);
-            extern int fs_make_folder(const char* path);
             user_info_t ui;
             task_t* cur = sched_get_current_task();
             int uid = cur ? cur->uid : 0;
@@ -465,9 +465,6 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
                 int i = 0; while (def[i]) { home_dir[i] = def[i]; i++; }
                 home_dir[i] = '\0';
             }
-            fs_lock();
-            if (!fs_dir_exists(home_dir)) fs_make_folder(home_dir);
-            fs_unlock();
         }
         char env_home[128], env_xdg_cfg[128], env_xdg_data[128], env_xdg_cache[128];
         {
@@ -616,4 +613,179 @@ int prog_load_module(const char* filename, const char* args) {
     if (my_tty) { my_tty->gfx_mode = 0; my_tty->fg_pid = -1; }
 
     return exit_code;
+}
+
+int prog_execve_linux(const char* filename, char* const* argv, int argc,
+                      char* const* envp, int envc,
+                      uint64_t* out_entry, uint64_t* out_sp) {
+    task_t* cur = sched_get_current_task();
+    if (!cur || !filename || !filename[0]) return -1;
+
+    fs_lock();
+    uint32_t fsize = fs_file_size(filename);
+    if (fsize == 0) { fs_unlock(); return -1; }
+    uint32_t hdr_read = fsize < (1024U * 1024U * 4U) ? fsize : 65536U;
+    int bytes = (fsize <= 1024U * 1024U * 4U)
+        ? fs_read_file(filename, kernel_temp_buf, 1024 * 1024 * 4)
+        : fs_read_at(filename, 0, kernel_temp_buf, hdr_read);
+    if (bytes <= 0) { fs_unlock(); return -1; }
+
+    prg_image_t img;
+    int stream_mode = (fsize > 1024U * 1024U * 4U);
+    int parse_ok = stream_mode
+        ? prg_parse_elf_at(kernel_temp_buf, (uint64_t)bytes, filename, PROG_LOAD_BASE, &img)
+        : prg_parse_image(kernel_temp_buf, bytes, &img);
+    if (parse_ok != 0 || !img.is_elf) { fs_unlock(); return -1; }
+
+    uint64_t* new_pml4 = vmm_create_address_space();
+    if (!new_pml4) { fs_unlock(); return -1; }
+    if (prg_map_image(new_pml4, &img) != 0) {
+        vmm_destroy_address_space(new_pml4);
+        fs_unlock();
+        return -1;
+    }
+
+    prg_image_t interp_img;
+    int has_interp = 0;
+    uint64_t start_entry = img.entry;
+    uint64_t at_base = 0;
+    static uint8_t s_exec_interp_buf[512 * 1024];
+    if (img.elf_interp[0]) {
+        int ib = fs_read_file(img.elf_interp, s_exec_interp_buf, sizeof(s_exec_interp_buf));
+        if (ib <= 0 || prg_parse_elf_at(s_exec_interp_buf, (uint64_t)ib, NULL, INTERP_LOAD_BASE, &interp_img) != 0 ||
+            prg_map_image(new_pml4, &interp_img) != 0) {
+            vmm_destroy_address_space(new_pml4);
+            fs_unlock();
+            return -1;
+        }
+        has_interp = 1;
+        start_entry = interp_img.entry;
+        at_base = INTERP_LOAD_BASE;
+    }
+
+    uint64_t old_cr3 = cur->cr3;
+    uint64_t cp_flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
+    vmm_switch_directory(new_pml4);
+
+    uint8_t* target = (uint8_t*)img.load_base;
+    uint64_t total_img = (uint64_t)img.image_pages * 4096ULL;
+    for (uint64_t i = 0; i < total_img; i++) target[i] = 0;
+    for (uint8_t s = 0; s < img.elf_seg_count; s++) {
+        uint8_t* dst = (uint8_t*)img.elf_segs[s].vaddr;
+        uint64_t fsz = img.elf_segs[s].filesz;
+        if (!stream_mode) {
+            uint8_t* src = kernel_temp_buf + img.elf_segs[s].offset;
+            for (uint64_t i = 0; i < fsz; i++) dst[i] = src[i];
+        } else {
+            uint64_t done = 0;
+            while (done < fsz) {
+                uint32_t chunk = (fsz - done > 65536U) ? 65536U : (uint32_t)(fsz - done);
+                __asm__ volatile("mov %0, %%cr3" :: "r"(old_cr3) : "memory");
+                int r = fs_read_at(filename, (uint32_t)(img.elf_segs[s].offset + done), kernel_temp_buf, chunk);
+                vmm_switch_directory(new_pml4);
+                if (r <= 0) break;
+                for (int i = 0; i < r; i++) dst[done + (uint64_t)i] = kernel_temp_buf[i];
+                done += (uint64_t)r;
+            }
+        }
+    }
+    if (has_interp) {
+        uint8_t* itgt = (uint8_t*)interp_img.load_base;
+        for (uint64_t i = 0; i < (uint64_t)interp_img.image_pages * 4096ULL; i++) itgt[i] = 0;
+        for (uint8_t s = 0; s < interp_img.elf_seg_count; s++) {
+            uint8_t* dst = (uint8_t*)interp_img.elf_segs[s].vaddr;
+            uint8_t* src = s_exec_interp_buf + interp_img.elf_segs[s].offset;
+            for (uint64_t i = 0; i < interp_img.elf_segs[s].filesz; i++) dst[i] = src[i];
+        }
+    }
+    fs_unlock();
+
+    // Строим SysV AMD64 стек (argc, argv, envp, auxv)
+    uint64_t sp = img.stack_top;
+    #define EXEC_PUSH_STR(dst_ptr, str) do { \
+        const char* _p = (str); \
+        uint64_t _l = 0; while (_p[_l]) _l++; \
+        sp -= (_l + 1); \
+        for (uint64_t _k = 0; _k <= _l; _k++) ((char*)sp)[_k] = _p[_k]; \
+        (dst_ptr) = sp; \
+    } while (0)
+
+    uint64_t argv_ptrs[32];
+    int narg = (argc > 0 && argc < 32) ? argc : 1;
+    if (argc > 0) {
+        for (int a = 0; a < narg; a++) EXEC_PUSH_STR(argv_ptrs[a], argv[a]);
+    } else {
+        EXEC_PUSH_STR(argv_ptrs[0], filename);
+    }
+
+    uint64_t env_ptrs[32];
+    int nenv = 0;
+    if (envc > 0) {
+        for (int e = 0; e < envc && e < 32; e++) EXEC_PUSH_STR(env_ptrs[nenv++], envp[e]);
+    } else {
+        const char* def_envs[] = {
+            "PATH=/cmd/bin:/programs",
+            "LD_LIBRARY_PATH=/usr/lib:/lib:/lib64",
+            "TERM=linux",
+            "HOME=/root"
+        };
+        for (int e = 0; e < 4; e++) EXEC_PUSH_STR(env_ptrs[nenv++], def_envs[e]);
+    }
+    #undef EXEC_PUSH_STR
+
+    sp -= 16;
+    uint64_t rand_va = sp;
+    for (int r = 0; r < 16; r++) ((uint8_t*)rand_va)[r] = (uint8_t)(0x5A ^ (r * 29));
+    sp &= ~15ULL;
+
+    uint64_t nwords = 1 + (uint64_t)narg + 1 + (uint64_t)nenv + 1 + 26;
+    if (nwords & 1) sp -= 8;
+    uint64_t* w = (uint64_t*)(sp - nwords * 8);
+    int idx = 0;
+    w[idx++] = (uint64_t)narg;
+    for (int a = 0; a < narg; a++) w[idx++] = argv_ptrs[a];
+    w[idx++] = 0;
+    for (int e = 0; e < nenv; e++) w[idx++] = env_ptrs[e];
+    w[idx++] = 0;
+    w[idx++] = 6;  w[idx++] = 4096;
+    w[idx++] = 3;  w[idx++] = img.elf_phdr_vaddr;
+    w[idx++] = 4;  w[idx++] = img.elf_phent;
+    w[idx++] = 5;  w[idx++] = img.elf_phnum;
+    w[idx++] = 7;  w[idx++] = at_base;
+    w[idx++] = 9;  w[idx++] = img.entry;
+    w[idx++] = 11; w[idx++] = (uint64_t)cur->uid;
+    w[idx++] = 12; w[idx++] = (uint64_t)cur->uid;
+    w[idx++] = 13; w[idx++] = (uint64_t)cur->gid;
+    w[idx++] = 14; w[idx++] = (uint64_t)cur->gid;
+    w[idx++] = 23; w[idx++] = 0;
+    w[idx++] = 25; w[idx++] = rand_va;
+    w[idx++] = 0;  w[idx++] = 0;
+
+    cur->cr3 = (uint64_t)new_pml4;
+    cur->heap_start = img.load_base + (uint64_t)img.image_pages * 4096ULL;
+    cur->heap_end   = cur->heap_start;
+    cur->mem_size   = (uint64_t)(img.image_pages + img.stack_pages) * 4096ULL + 4096ULL + PROC_KSTACK_SIZE;
+    cur->fs_base    = 0;
+    __asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"(0U), "d"(0U));
+
+    if (old_cr3 && old_cr3 != (uint64_t)vmm_get_kernel_pml4_phys()) {
+        vmm_destroy_address_space((uint64_t*)old_cr3);
+    }
+
+    const char* bn = filename;
+    for (const char* p = filename; *p; p++) if (*p == '/') bn = p + 1;
+    int np = 0;
+    while (bn[np] && np < 15) { cur->name[np] = bn[np]; np++; }
+    cur->name[np] = '\0';
+    sched_set_exe(cur, filename, cur->cwd);
+
+    extern void linux_abi_exec_reset(int tgid);
+    linux_abi_exec_reset((int)(cur->tgid ? cur->tgid : cur->pid));
+
+    __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
+
+    if (out_entry) *out_entry = start_entry;
+    if (out_sp)    *out_sp    = (uint64_t)w;
+    return 0;
 }

@@ -868,8 +868,41 @@ case 31: { // sys_execve(const char* filename, const char* args)
             // 3. Право на исполнение
             if (!perm_check(c_uid, c_gid, filename, fs_caller_cwd(), PERM_X)) return (uint64_t)-1;
 
-            // 4. Читаем бинарник с диска. fs_lock держим, пока образ не скопирован:
-            // kernel_temp_buf общий с prog_load_module
+            // 4. Читаем бинарник с диска. Если это Linux ELF64 — используем полноценный
+            // загрузчик prog_execve_linux (PT_INTERP + auxv + argv/envp + streaming >4MB).
+            {
+                uint8_t magic4[4] = {0, 0, 0, 0};
+                fs_lock();
+                int mr = fs_read_at(filename, 0, magic4, 4);
+                fs_unlock();
+                if (mr == 4 && magic4[0] == 0x7F && magic4[1] == 'E' && magic4[2] == 'L' && magic4[3] == 'F') {
+                    char* av[2];
+                    av[0] = (char*)filename;
+                    av[1] = new_arg[0] ? new_arg : NULL;
+                    int ac = new_arg[0] ? 2 : 1;
+                    uint64_t new_rip = 0, new_rsp = 0;
+                    if (prog_execve_linux(filename, av, ac, NULL, 0, &new_rip, &new_rsp) != 0)
+                        return (uint64_t)-1;
+                    for (int fd = 3; fd < MAX_FD; fd++) {
+                        if (caller && caller->fd_table[fd]) {
+                            vfs_release_fd(caller->fd_table[fd]);
+                            caller->fd_table[fd] = NULL;
+                        }
+                    }
+                    vfs_node_t* tty_node = devfs_get_node("tty");
+                    if (tty_node && caller) {
+                        if (!caller->fd_table[0]) caller->fd_table[0] = vfs_allocate_fd(tty_node, O_RDONLY);
+                        if (!caller->fd_table[1]) caller->fd_table[1] = vfs_allocate_fd(tty_node, O_WRONLY);
+                        if (!caller->fd_table[2]) caller->fd_table[2] = vfs_allocate_fd(tty_node, O_WRONLY);
+                    }
+                    frame[10] = 0;       // RDX = 0 (rtld_fini)
+                    frame[15] = new_rip; // RIP
+                    frame[18] = new_rsp; // RSP
+                    return 0;
+                }
+            }
+
+            // fs_lock держим, пока образ не скопирован: kernel_temp_buf общий с prog_load_module
             extern uint8_t kernel_temp_buf[];
             fs_lock();
             int bytes = fs_read_file(filename, kernel_temp_buf, 1024 * 1024 * 4);

@@ -78,6 +78,11 @@ struct task;
 struct task* prog_spawn(const char* filename, const char* arg, int uid, int gid, int allow_desktop_app, int* err);
 
 int prog_load_module(const char* filename, const char* args);
+
+// Linux execve(2): заменить образ текущего процесса на ELF64 + argv/envp
+int prog_execve_linux(const char* path, char* const* argv, int argc,
+                      char* const* envp, int envc,
+                      uint64_t* out_entry, uint64_t* out_sp);
 int prog_read_file_by_path(const char* path, uint8_t* buffer, uint32_t max_size);
 
 extern int g_desktop_pid;   // PID запущенного desktop.prg (-1 — не запущен)

@@ -14,8 +14,18 @@ typedef struct {
 // Главный диспетчер Linux x86_64 syscall (вызывается из user_mode.c)
 int64_t linux_syscall_dispatch(linux_regs_t* r);
 
-// Освободить все Linux-ресурсы процесса (memfd, Wayland-сокеты) при exit/kill
+// Освободить все Linux-ресурсы процесса (memfd, Wayland-сокеты, сигналы) при exit/kill
 void linux_abi_task_exit(int pid);
+
+// Клонировать Linux-ресурсы (сигналы, Linux-FD) при fork()
+void linux_abi_fork_clone(int parent_tgid, int child_tgid);
+
+// Сбросить обработчики сигналов к SIG_DFL при execve()
+void linux_abi_exec_reset(int tgid);
+
+// Доставить исключение CPU (Ring 3) как POSIX-сигнал (SIGSEGV/SIGFPE/SIGILL/...).
+// Возвращает 1, если кадр exc_frame перенаправлен на sa_handler.
+int  linux_signal_deliver_exception(uint64_t* exc_frame, int exc_no, uint64_t cr2);
 
 // Внутренний мост Wayland <-> desktop.prg (linux_wayland.c)
 struct task;

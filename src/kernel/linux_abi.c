@@ -126,8 +126,10 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
 }
 
 // Linux errno (отрицательные возвраты сисколлов)
+#define L_ESRCH        3
 #define L_ENOENT       2
 #define L_EBADF        9
+#define L_ECHILD       10
 #define L_EAGAIN       11
 #define L_ENOMEM       12
 #define L_EFAULT       14
@@ -137,6 +139,78 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
 #define L_ENOTSOCK     88
 #define L_EAFNOSUPPORT 97
 #define L_ECONNREFUSED 111
+
+// --- Stage 1: POSIX-сигналы (per-tgid sigaction + per-tid sigmask/sigaltstack) ---
+#define LINUX_NSIG       65
+#define LINUX_SIG_PROCS  32
+#define LINUX_SIG_THRDS  64
+
+#define L_SA_SIGINFO     0x00000004ULL
+#define L_SA_RESTORER    0x04000000ULL
+#define L_SA_ONSTACK     0x08000000ULL
+#define L_SA_RESETHAND   0x80000000ULL
+#define L_SS_DISABLE     2
+
+typedef struct {
+    uint64_t sa_handler;
+    uint64_t sa_flags;
+    uint64_t sa_restorer;
+    uint64_t sa_mask;
+} linux_ksigaction_t;
+
+typedef struct {
+    int                used;
+    int                tgid;
+    linux_ksigaction_t actions[LINUX_NSIG];
+} linux_sig_proc_t;
+
+typedef struct {
+    int      used;
+    int      tid;
+    uint64_t sigmask;
+    uint64_t alt_sp;
+    uint64_t alt_size;
+    int32_t  alt_flags;
+} linux_sig_thread_t;
+
+static linux_sig_proc_t   s_sig_procs[LINUX_SIG_PROCS];
+static linux_sig_thread_t s_sig_threads[LINUX_SIG_THRDS];
+
+static linux_sig_proc_t* sig_proc_get(int tgid, int create) {
+    if (tgid <= 0) return NULL;
+    for (int i = 0; i < LINUX_SIG_PROCS; i++)
+        if (s_sig_procs[i].used && s_sig_procs[i].tgid == tgid) return &s_sig_procs[i];
+    if (!create) return NULL;
+    for (int i = 0; i < LINUX_SIG_PROCS; i++) {
+        if (!s_sig_procs[i].used) {
+            uint8_t* p = (uint8_t*)&s_sig_procs[i];
+            for (uint64_t k = 0; k < sizeof(linux_sig_proc_t); k++) p[k] = 0;
+            s_sig_procs[i].used = 1;
+            s_sig_procs[i].tgid = tgid;
+            return &s_sig_procs[i];
+        }
+    }
+    return NULL;
+}
+
+static linux_sig_thread_t* sig_thread_get(int tid, int create) {
+    if (tid <= 0) return NULL;
+    for (int i = 0; i < LINUX_SIG_THRDS; i++)
+        if (s_sig_threads[i].used && s_sig_threads[i].tid == tid) return &s_sig_threads[i];
+    if (!create) return NULL;
+    for (int i = 0; i < LINUX_SIG_THRDS; i++) {
+        if (!s_sig_threads[i].used) {
+            s_sig_threads[i].used      = 1;
+            s_sig_threads[i].tid       = tid;
+            s_sig_threads[i].sigmask   = 0;
+            s_sig_threads[i].alt_sp    = 0;
+            s_sig_threads[i].alt_size  = 0;
+            s_sig_threads[i].alt_flags = L_SS_DISABLE;
+            return &s_sig_threads[i];
+        }
+    }
+    return NULL;
+}
 
 // Специальные файловые дескрипторы Linux-слоя (не пересекаются с VFS 0..127)
 #define LINUX_FD_BASE   200
@@ -317,6 +391,217 @@ void linux_abi_task_exit(int pid) {
             s_mms[i].next_va = 0;
         }
     }
+    for (int i = 0; i < LINUX_SIG_PROCS; i++) {
+        if (s_sig_procs[i].used && s_sig_procs[i].tgid == pid) {
+            s_sig_procs[i].used = 0;
+            s_sig_procs[i].tgid = 0;
+        }
+    }
+    for (int i = 0; i < LINUX_SIG_THRDS; i++) {
+        if (s_sig_threads[i].used && s_sig_threads[i].tid == pid) {
+            s_sig_threads[i].used = 0;
+            s_sig_threads[i].tid  = 0;
+        }
+    }
+}
+
+void linux_abi_fork_clone(int parent_tgid, int child_tgid) {
+    linux_sig_proc_t* sp = sig_proc_get(parent_tgid, 0);
+    if (sp) {
+        linux_sig_proc_t* sc = sig_proc_get(child_tgid, 1);
+        if (sc) {
+            for (int i = 0; i < LINUX_NSIG; i++) sc->actions[i] = sp->actions[i];
+        }
+    }
+    // Клонируем next_va mmap-аллокатора
+    for (int i = 0; i < LINUX_MM_SLOTS; i++) {
+        if (s_mms[i].pid == parent_tgid) {
+            for (int j = 0; j < LINUX_MM_SLOTS; j++) {
+                if (s_mms[j].pid == 0) {
+                    s_mms[j].pid = child_tgid;
+                    s_mms[j].next_va = s_mms[i].next_va;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    // Клонируем Linux-FD (pipe, eventfd и т.д.)
+    for (int i = 0; i < LINUX_FD_SLOTS; i++) {
+        if (s_lfds[i].used && s_lfds[i].pid == parent_tgid &&
+            (s_lfds[i].kind == LFD_PIPE_R || s_lfds[i].kind == LFD_PIPE_W || s_lfds[i].kind == LFD_EVENTFD)) {
+            for (int j = 0; j < LINUX_FD_SLOTS; j++) {
+                if (!s_lfds[j].used) {
+                    const uint8_t* sp_b = (const uint8_t*)&s_lfds[i];
+                    uint8_t* dp_b = (uint8_t*)&s_lfds[j];
+                    for (uint64_t b = 0; b < sizeof(linux_fd_t); b++) dp_b[b] = sp_b[b];
+                    s_lfds[j].pid = child_tgid;
+                    if (s_lfds[j].kind == LFD_PIPE_R && s_lfds[j].pipe_idx >= 0) s_pipes[s_lfds[j].pipe_idx].readers++;
+                    if (s_lfds[j].kind == LFD_PIPE_W && s_lfds[j].pipe_idx >= 0) s_pipes[s_lfds[j].pipe_idx].writers++;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void linux_abi_exec_reset(int tgid) {
+    linux_sig_proc_t* sp = sig_proc_get(tgid, 0);
+    if (sp) {
+        for (int i = 1; i < LINUX_NSIG; i++) {
+            // POSIX: SIG_IGN сохраняется, пользовательские обработчики сбрасываются в SIG_DFL
+            if (sp->actions[i].sa_handler != 1ULL) {
+                sp->actions[i].sa_handler  = 0;
+                sp->actions[i].sa_flags    = 0;
+                sp->actions[i].sa_restorer = 0;
+                sp->actions[i].sa_mask     = 0;
+            }
+        }
+    }
+    for (int i = 0; i < LINUX_MM_SLOTS; i++) {
+        if (s_mms[i].pid == tgid) {
+            s_mms[i].next_va = 0x0000460000000000ULL;
+            break;
+        }
+    }
+}
+
+// --- Доставка POSIX-сигнала (rt_sigframe на стеке Ring 3) ---
+// Точные смещения Linux x86_64 glibc:
+//   sizeof(ucontext_t) = 968, uc_mcontext.gregs = 40, uc_mcontext.fpregs = 224, uc_sigmask = 296
+//   sizeof(siginfo_t)  = 128, si_signo = 0, si_errno = 4, si_code = 8, si_addr = 16
+static int setup_rt_sigframe(task_t* me, int sig, int si_code, uint64_t si_addr,
+                             uint64_t err_code, uint64_t trapno,
+                             const linux_ksigaction_t* act,
+                             uint64_t gregs_in[18], uint64_t* out_rip, uint64_t* out_rsp,
+                             uint64_t* out_rdi, uint64_t* out_rsi, uint64_t* out_rdx,
+                             uint64_t* out_rflags) {
+    if (!me || !act || act->sa_handler <= 1ULL || !act->sa_restorer) return 0;
+
+    linux_sig_thread_t* st = sig_thread_get((int)me->pid, 1);
+    uint64_t base_sp = gregs_in[15]; // REG_RSP
+    if ((act->sa_flags & L_SA_ONSTACK) && st && !(st->alt_flags & L_SS_DISABLE) &&
+        st->alt_sp && st->alt_size >= 4096) {
+        if (base_sp < st->alt_sp || base_sp >= st->alt_sp + st->alt_size)
+            base_sp = st->alt_sp + st->alt_size;
+    }
+
+    // Отступаем 128 байт Red Zone и выравниваем: frame_rsp % 16 == 8 (SysV ABI при входе в handler)
+    uint64_t sp = (base_sp - 128ULL) & ~15ULL;
+    uint64_t frame_rsp = sp - 1608ULL; // 8 (pretcode) + 968 (ucontext) + 128 (siginfo) + 504 -> 1608
+    if (frame_rsp < 0x10000ULL || !vmm_user_range_ok(frame_rsp, 1616ULL)) return 0;
+
+    uint64_t uc_va = frame_rsp + 8ULL;
+    uint64_t si_va = uc_va + 968ULL;
+    uint64_t fp_va = si_va + 128ULL;
+
+    uint8_t* fptr = (uint8_t*)frame_rsp;
+    for (uint64_t i = 0; i < 1616ULL; i++) fptr[i] = 0;
+
+    *(uint64_t*)frame_rsp = act->sa_restorer;
+
+    // ucontext_t
+    uint8_t* uc = (uint8_t*)uc_va;
+    if (st) {
+        *(uint64_t*)(uc + 16) = st->alt_sp;
+        *(int32_t*) (uc + 24) = st->alt_flags;
+        *(uint64_t*)(uc + 32) = st->alt_size;
+        *(uint64_t*)(uc + 296) = st->sigmask;
+    } else {
+        *(int32_t*)(uc + 24) = L_SS_DISABLE;
+    }
+    uint64_t* gr = (uint64_t*)(uc + 40);
+    for (int i = 0; i < 18; i++) gr[i] = gregs_in[i];
+    gr[18] = 0x000000000000001BULL; // CSGSFS (CS=0x1B)
+    gr[19] = err_code;              // REG_ERR
+    gr[20] = trapno;                // REG_TRAPNO
+    gr[21] = st ? st->sigmask : 0;  // REG_OLDMASK
+    gr[22] = si_addr;               // REG_CR2
+    *(uint64_t*)(uc + 224) = fp_va; // uc_mcontext.fpregs
+
+    // siginfo_t
+    uint8_t* si = (uint8_t*)si_va;
+    *(int32_t*) (si + 0)  = sig;
+    *(int32_t*) (si + 4)  = 0;
+    *(int32_t*) (si + 8)  = si_code;
+    *(uint64_t*)(si + 16) = si_addr;
+
+    if (st) {
+        st->sigmask |= act->sa_mask;
+        if (!(act->sa_flags & 0x40000000ULL)) { // !SA_NODEFER
+            if (sig >= 1 && sig <= 64) st->sigmask |= (1ULL << (sig - 1));
+        }
+        st->sigmask &= ~((1ULL << 8) | (1ULL << 18)); // SIGKILL/SIGSTOP не маскируются
+    }
+
+    *out_rip    = act->sa_handler;
+    *out_rsp    = frame_rsp;
+    *out_rdi    = (uint64_t)sig;
+    *out_rsi    = si_va;
+    *out_rdx    = uc_va;
+    *out_rflags = (gregs_in[17] & ~0x400ULL) | 0x200ULL;
+    return 1;
+}
+
+int linux_signal_deliver_exception(uint64_t* exc_frame, int exc_no, uint64_t cr2) {
+    task_t* me = sched_get_current_task();
+    if (!me || !me->is_process || !exc_frame) return 0;
+
+    int sig = 0, si_code = 1;
+    switch (exc_no) {
+        case 14: sig = 11; si_code = (exc_frame[16] & 1) ? 2 : 1; break; // #PF -> SIGSEGV (ACCERR/MAPERR)
+        case 13: sig = 11; si_code = 128; break;                         // #GP -> SIGSEGV (SI_KERNEL)
+        case 0:  sig = 8;  si_code = 1; break;                           // #DE -> SIGFPE (FPE_INTDIV)
+        case 16:
+        case 19: sig = 8;  si_code = 7; break;                           // #MF/#XM -> SIGFPE
+        case 6:  sig = 4;  si_code = 1; break;                           // #UD -> SIGILL
+        case 3:  sig = 5;  si_code = 1; break;                           // #BP -> SIGTRAP
+        case 17: sig = 7;  si_code = 1; break;                           // #AC -> SIGBUS
+        default: return 0;
+    }
+
+    linux_sig_proc_t* sp = sig_proc_get(task_tgid(me), 0);
+    if (!sp) return 0;
+    linux_ksigaction_t act = sp->actions[sig];
+    if (act.sa_handler <= 1ULL) return 0; // SIG_DFL / SIG_IGN -> стандартный crash
+
+    // Снимаем все 18 регистров из кадра interrupts.asm
+    uint64_t gregs[18];
+    gregs[0]  = exc_frame[7];  // R8
+    gregs[1]  = exc_frame[6];  // R9
+    gregs[2]  = exc_frame[5];  // R10
+    gregs[3]  = exc_frame[4];  // R11
+    gregs[4]  = exc_frame[3];  // R12
+    gregs[5]  = exc_frame[2];  // R13
+    gregs[6]  = exc_frame[1];  // R14
+    gregs[7]  = exc_frame[0];  // R15
+    gregs[8]  = exc_frame[9];  // RDI
+    gregs[9]  = exc_frame[10]; // RSI
+    gregs[10] = exc_frame[8];  // RBP
+    gregs[11] = exc_frame[13]; // RBX
+    gregs[12] = exc_frame[11]; // RDX
+    gregs[13] = exc_frame[14]; // RAX
+    gregs[14] = exc_frame[12]; // RCX
+    gregs[15] = exc_frame[20]; // RSP
+    gregs[16] = exc_frame[17]; // RIP
+    gregs[17] = exc_frame[19]; // RFLAGS
+
+    uint64_t new_rip, new_rsp, new_rdi, new_rsi, new_rdx, new_rfl;
+    if (!setup_rt_sigframe(me, sig, si_code, (exc_no == 14) ? cr2 : exc_frame[17],
+                           exc_frame[16], (uint64_t)exc_no, &act, gregs,
+                           &new_rip, &new_rsp, &new_rdi, &new_rsi, &new_rdx, &new_rfl)) {
+        return 0;
+    }
+
+    if (act.sa_flags & L_SA_RESETHAND) sp->actions[sig].sa_handler = 0;
+
+    exc_frame[17] = new_rip;
+    exc_frame[20] = new_rsp;
+    exc_frame[9]  = new_rdi;
+    exc_frame[10] = new_rsi;
+    exc_frame[11] = new_rdx;
+    exc_frame[19] = new_rfl;
+    return 1;
 }
 
 // Безопасное копирование строк / буферов
@@ -624,7 +909,6 @@ static int64_t lsys_brk(task_t* me, uint64_t new_brk) {
 
 static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
                          uint64_t flags, int64_t fd, uint64_t off) {
-    (void)prot;
     if (!me || len == 0) return -L_EINVAL;
 
     int is_fixed = (flags & 0x10) != 0; // MAP_FIXED
@@ -640,7 +924,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
     }
 
     uint64_t pages = (len + 4095ULL) / 4096ULL;
-    if (pages > 32768) return -L_ENOMEM; // потолок 128 МБ на один mmap
+    if (pages > 131072) return -L_ENOMEM; // потолок 512 МБ на один mmap (для JVM heap/codecache)
 
     uint64_t base = 0;
     if (is_fixed) {
@@ -655,7 +939,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
     uint64_t* pml4 = (uint64_t*)me->cr3;
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t va = base + i * 4096ULL;
-        if (!is_fixed || !vmm_user_range_ok(va, 4096)) {
+        if (!is_fixed || !vmm_page_present(pml4, va)) {
             void* phys = pmm_alloc_page();
             if (!phys) return -L_ENOMEM;
             bzero_local((void*)PHYS_TO_VIRT(phys), 4096);
@@ -664,6 +948,8 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
                 return -L_ENOMEM;
             }
         } else {
+            // Страница уже есть (например, была зарезервирована с PROT_NONE) — делаем RW и зануляем
+            vmm_protect_range(pml4, va, 1, 3);
             bzero_local((void*)va, 4096);
         }
     }
@@ -681,6 +967,11 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
             if (rd <= 0) break;
             done += (uint64_t)rd;
         }
+    }
+
+    // 3. Применяем запрошенные права доступа (PROT_NONE для guard/safepoint страниц JVM!)
+    if (prot == 0) {
+        vmm_protect_range(pml4, base, pages, 0);
     }
 
     return (int64_t)base;
@@ -870,16 +1161,126 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 9: // mmap
             return lsys_mmap(me, a1, a2, a3, a4, (int64_t)a5, a6);
 
-        case 10: // mprotect
-        case 11: // munmap
+        case 10: { // mprotect(addr, len, prot)
+            if (!me) return -L_EINVAL;
+            if (a1 & 0xFFFULL) return -L_EINVAL;
+            if (a2 == 0) return 0;
+            uint64_t pages = (a2 + 4095ULL) / 4096ULL;
+            vmm_protect_range((uint64_t*)me->cr3, a1, pages, (uint32_t)a3);
             return 0;
+        }
+
+        case 11: { // munmap(addr, len)
+            if (!me) return -L_EINVAL;
+            if (a1 & 0xFFFULL) return -L_EINVAL;
+            if (a2 == 0) return 0;
+            uint64_t pages = (a2 + 4095ULL) / 4096ULL;
+            vmm_unmap_free_range((uint64_t*)me->cr3, a1, pages);
+            return 0;
+        }
 
         case 12: // brk
             return lsys_brk(me, a1);
 
-        case 13: // rt_sigaction
-        case 14: // rt_sigprocmask
+        case 13: { // rt_sigaction(signum, act, oldact, sigsetsize)
+            int sig = (int)a1;
+            if (sig < 1 || sig >= LINUX_NSIG) return -L_EINVAL;
+            linux_sig_proc_t* sp = sig_proc_get(task_tgid(me), 1);
+            if (!sp) return -L_ENOMEM;
+            if (a3) {
+                if (!vmm_user_range_ok(a3, sizeof(linux_ksigaction_t))) return -L_EFAULT;
+                *(linux_ksigaction_t*)a3 = sp->actions[sig];
+            }
+            if (a2) {
+                if (sig == 9 || sig == 19) return -L_EINVAL; // SIGKILL / SIGSTOP
+                if (!vmm_user_range_ok(a2, sizeof(linux_ksigaction_t))) return -L_EFAULT;
+                sp->actions[sig] = *(const linux_ksigaction_t*)a2;
+            }
             return 0;
+        }
+
+        case 14: { // rt_sigprocmask(how, set, oldset, sigsetsize)
+            linux_sig_thread_t* st = sig_thread_get(me ? (int)me->pid : 0, 1);
+            if (!st) return -L_ENOMEM;
+            if (a3) {
+                if (!vmm_user_range_ok(a3, 8)) return -L_EFAULT;
+                *(uint64_t*)a3 = st->sigmask;
+            }
+            if (a2) {
+                if (!vmm_user_range_ok(a2, 8)) return -L_EFAULT;
+                uint64_t nset = *(const uint64_t*)a2;
+                if (a1 == 0) st->sigmask |= nset;       // SIG_BLOCK
+                else if (a1 == 1) st->sigmask &= ~nset; // SIG_UNBLOCK
+                else if (a1 == 2) st->sigmask = nset;   // SIG_SETMASK
+                else return -L_EINVAL;
+                st->sigmask &= ~((1ULL << 8) | (1ULL << 18));
+            }
+            return 0;
+        }
+
+        case 15: { // rt_sigreturn() — восстанавливает все регистры из ucontext_t на стеке Ring 3
+            uint64_t uc_va = r->rsp;
+            if (!vmm_user_range_ok(uc_va, 968ULL)) return -L_EFAULT;
+            const uint8_t* uc = (const uint8_t*)uc_va;
+            const uint64_t* gr = (const uint64_t*)(uc + 40);
+            r->r8     = gr[0];
+            r->r9     = gr[1];
+            r->r10    = gr[2];
+            r->r11    = gr[3];
+            r->r12    = gr[4];
+            r->r13    = gr[5];
+            r->r14    = gr[6];
+            r->r15    = gr[7];
+            r->rdi    = gr[8];
+            r->rsi    = gr[9];
+            r->rbp    = gr[10];
+            r->rbx    = gr[11];
+            r->rdx    = gr[12];
+            r->rax    = gr[13];
+            r->rcx    = gr[14];
+            r->rsp    = gr[15];
+            r->rip    = gr[16];
+            r->rflags = (gr[17] & 0x0003FFFFULL) | 0x202ULL;
+            linux_sig_thread_t* st = sig_thread_get(me ? (int)me->pid : 0, 0);
+            if (st) st->sigmask = *(const uint64_t*)(uc + 296) & ~((1ULL << 8) | (1ULL << 18));
+            return (int64_t)r->rax; // linux_syscall_entry запишет возврат в r->rax!
+        }
+
+        case 28: { // madvise(addr, length, advice)
+            if (a3 == 4 /* MADV_DONTNEED */ && a2 > 0 && (a1 & 0xFFFULL) == 0) {
+                uint64_t pages = (a2 + 4095ULL) / 4096ULL;
+                if (pages > 65536) pages = 65536;
+                for (uint64_t i = 0; i < pages; i++) {
+                    uint64_t va = a1 + i * 4096ULL;
+                    if (vmm_user_page_phys(va, 1) != ~0ULL) bzero_local((void*)va, 4096);
+                }
+            }
+            return 0;
+        }
+
+        case 131: { // sigaltstack(ss, old_ss)
+            linux_sig_thread_t* st = sig_thread_get(me ? (int)me->pid : 0, 1);
+            if (!st) return -L_ENOMEM;
+            if (a2) {
+                if (!vmm_user_range_ok(a2, 24)) return -L_EFAULT;
+                *(uint64_t*)(a2 + 0)  = st->alt_sp;
+                *(int32_t*) (a2 + 8)  = st->alt_flags;
+                *(int32_t*) (a2 + 12) = 0;
+                *(uint64_t*)(a2 + 16) = st->alt_size;
+            }
+            if (a1) {
+                if (!vmm_user_range_ok(a1, 24)) return -L_EFAULT;
+                int32_t fl = *(const int32_t*)(a1 + 8);
+                if (fl & L_SS_DISABLE) {
+                    st->alt_sp = 0; st->alt_size = 0; st->alt_flags = L_SS_DISABLE;
+                } else {
+                    st->alt_sp = *(const uint64_t*)(a1 + 0);
+                    st->alt_size = *(const uint64_t*)(a1 + 16);
+                    st->alt_flags = 0;
+                }
+            }
+            return 0;
+        }
 
         case 16: // ioctl
             return vfs_sys_ioctl((int)a1, a2, a3);
@@ -1014,7 +1415,107 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
                 task_t* th = sched_spawn_thread(r, child_stack, tls, ptid, ctid, flags);
                 return th ? (int64_t)th->pid : -L_ENOMEM;
             }
-            return -L_ENOSYS;
+            // fork-подобный clone (SIGCHLD / CLONE_VFORK)
+            task_t* ch = sched_spawn_linux_fork(r, child_stack);
+            if (!ch) return -L_ENOMEM;
+            if ((flags & 0x00100000ULL) && ptid && vmm_user_range_ok(ptid, 4))
+                *(uint32_t*)ptid = (uint32_t)ch->pid;
+            return (int64_t)ch->pid;
+        }
+
+        case 57:   // fork()
+        case 58: { // vfork()
+            task_t* ch = sched_spawn_linux_fork(r, 0);
+            return ch ? (int64_t)ch->pid : -L_ENOMEM;
+        }
+
+        case 59: { // execve(pathname, argv, envp)
+            if (!vmm_user_str_ok(a1, 256)) return -L_EFAULT;
+            static char kpath[256];
+            static char kargv_buf[32][128];
+            static char* kargv[32];
+            static char kenv_buf[32][160];
+            static char* kenv[32];
+            copy_cstr(kpath, (const char*)a1, sizeof(kpath));
+            int argc = 0, envc = 0;
+            if (a2) {
+                const uint64_t* av = (const uint64_t*)a2;
+                while (argc < 31 && vmm_user_range_ok((uint64_t)&av[argc], 8) && av[argc]) {
+                    if (!vmm_user_str_ok(av[argc], 128)) break;
+                    copy_cstr(kargv_buf[argc], (const char*)av[argc], 128);
+                    kargv[argc] = kargv_buf[argc];
+                    argc++;
+                }
+            }
+            if (a3) {
+                const uint64_t* ev = (const uint64_t*)a3;
+                while (envc < 31 && vmm_user_range_ok((uint64_t)&ev[envc], 8) && ev[envc]) {
+                    if (!vmm_user_str_ok(ev[envc], 160)) break;
+                    copy_cstr(kenv_buf[envc], (const char*)ev[envc], 160);
+                    kenv[envc] = kenv_buf[envc];
+                    envc++;
+                }
+            }
+            extern int prog_execve_linux(const char* path, char* const* argv, int argc,
+                                         char* const* envp, int envc,
+                                         uint64_t* out_entry, uint64_t* out_sp);
+            uint64_t new_rip = 0, new_rsp = 0;
+            int er = prog_execve_linux(kpath, kargv, argc, kenv, envc, &new_rip, &new_rsp);
+            if (er < 0) return -L_ENOENT;
+            r->rip    = new_rip;
+            r->rsp    = new_rsp;
+            r->rdx    = 0;
+            r->rax    = 0;
+            r->rflags = 0x202ULL;
+            return 0;
+        }
+
+        case 61: { // wait4(pid, wstatus, options, rusage)
+            int target_pid = (int)(int32_t)a1;
+            int options    = (int)a3;
+            int code = 0;
+            for (;;) {
+                int reaped = sched_reap_zombie(me, target_pid, &code);
+                if (reaped > 0) {
+                    if (a2 && vmm_user_range_ok(a2, 4))
+                        *(int32_t*)a2 = ((code & 0xFF) << 8); // WIFEXITED(status)
+                    return (int64_t)reaped;
+                }
+                if (!sched_has_child(me, target_pid)) return -L_ECHILD;
+                if (options & 1) return 0; // WNOHANG
+                sched_sleep_ms(5);
+            }
+        }
+
+        case 62: { // kill(pid, sig)
+            int pid = (int)(int32_t)a1, sig = (int)a2;
+            if (sig < 0 || sig >= LINUX_NSIG) return -L_EINVAL;
+            if (sig == 0) return sched_pid_alive((uint64_t)pid) ? 0 : -L_ESRCH;
+            if (me && (pid == (int)me->pid || pid == task_tgid(me))) {
+                linux_sig_proc_t* sp = sig_proc_get(task_tgid(me), 0);
+                if (sp && sp->actions[sig].sa_handler > 1ULL && sp->actions[sig].sa_restorer) {
+                    uint64_t gregs[18] = {
+                        r->r8, r->r9, r->r10, r->r11, r->r12, r->r13, r->r14, r->r15,
+                        r->rdi, r->rsi, r->rbp, r->rbx, r->rdx, 0 /* return 0 */, r->rcx,
+                        r->rsp, r->rip, r->rflags
+                    };
+                    uint64_t nrip, nrsp, nrdi, nrsi, nrdx, nrfl;
+                    if (setup_rt_sigframe(me, sig, 0, 0, 0, 0, &sp->actions[sig], gregs,
+                                          &nrip, &nrsp, &nrdi, &nrsi, &nrdx, &nrfl)) {
+                        r->rip = nrip; r->rsp = nrsp; r->rdi = nrdi; r->rsi = nrsi; r->rdx = nrdx; r->rflags = nrfl;
+                        return 0;
+                    }
+                }
+                if (sig == 9 || sig == 15 || sig == 6 || sig == 2) {
+                    sched_kill_thread_group((uint64_t)task_tgid(me), me->pid);
+                    sched_exit_current(128 + sig);
+                }
+                return 0;
+            }
+            if (sig == 9 || sig == 15 || sig == 2) {
+                return sched_send_signal((uint64_t)pid, sig) == 0 ? 0 : -L_ESRCH;
+            }
+            return 0;
         }
 
         case 41: { // socket(domain, type, protocol)
@@ -1487,7 +1988,6 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
 
         // --- Дополнительные Linux сисколлы для Qt6 / GLib / Telegram Desktop ---
-        case 28:  // madvise
         case 73:  // flock
         case 74:  // fsync
         case 75:  // fdatasync
@@ -1495,7 +1995,6 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 91:  // fchmod
         case 92:  // chown
         case 93:  // fchown
-        case 131: // sigaltstack
         case 157: // prctl
         case 280: // utimensat
             return 0;

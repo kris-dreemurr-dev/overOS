@@ -6,6 +6,7 @@
 #define PDPT_INDEX(va) (((uint64_t)(va) >> 30) & 0x1FF)
 #define PD_INDEX(va)   (((uint64_t)(va) >> 21) & 0x1FF)
 #define PT_INDEX(va)   (((uint64_t)(va) >> 12) & 0x1FF)
+#define VMM_ADDR_MASK  0x000FFFFFFFFFF000ULL
 
 uint64_t* kernel_pml4 = NULL; 
 uint64_t kernel_pml4_phys = 0;
@@ -160,6 +161,12 @@ int vmm_map_page(uint64_t* phys_pml4, uint64_t virt_addr, uint64_t phys_addr, ui
     int pd_i   = PD_INDEX(virt_addr);
     int pt_i   = PT_INDEX(virt_addr);
 
+    // Промежуточные уровни (PML4/PDPT/PD) для пользовательских страниц всегда
+    // держим с VMM_FLAG_WRITABLE | VMM_FLAG_USER, чтобы права каждой 4КБ-страницы
+    // (PROT_NONE / PROT_READ / PROT_WRITE) задавались независимо на уровне PT.
+    uint64_t dir_flags = (uint64_t)flags | VMM_FLAG_PRESENT;
+    if (flags & VMM_FLAG_USER) dir_flags |= VMM_FLAG_WRITABLE | VMM_FLAG_USER;
+
     // 1. Уровень PML4 -> PDPT
     uint64_t* pdpt;
     if (!(pml4[pml4_i] & VMM_FLAG_PRESENT)) {
@@ -168,9 +175,10 @@ int vmm_map_page(uint64_t* phys_pml4, uint64_t virt_addr, uint64_t phys_addr, ui
         pdpt = (uint64_t*)PHYS_TO_VIRT(phys_pdpt);
         for (int i = 0; i < 512; i++) pdpt[i] = 0;
         // В PML4 пишем физический адрес PDPT
-        pml4[pml4_i] = (uint64_t)phys_pdpt | flags | VMM_FLAG_PRESENT;
+        pml4[pml4_i] = (uint64_t)phys_pdpt | dir_flags;
     } else {
-        pdpt = (uint64_t*)PHYS_TO_VIRT(pml4[pml4_i] & ~0xFFF);
+        if (flags & VMM_FLAG_USER) pml4[pml4_i] |= (VMM_FLAG_WRITABLE | VMM_FLAG_USER);
+        pdpt = (uint64_t*)PHYS_TO_VIRT(pml4[pml4_i] & VMM_ADDR_MASK);
     }
 
     // 2. Уровень PDPT -> PD
@@ -181,9 +189,10 @@ int vmm_map_page(uint64_t* phys_pml4, uint64_t virt_addr, uint64_t phys_addr, ui
         pd = (uint64_t*)PHYS_TO_VIRT(phys_pd);
         for (int i = 0; i < 512; i++) pd[i] = 0;
         // В PDPT пишем физический адрес PD
-        pdpt[pdpt_i] = (uint64_t)phys_pd | flags | VMM_FLAG_PRESENT;
+        pdpt[pdpt_i] = (uint64_t)phys_pd | dir_flags;
     } else {
-        pd = (uint64_t*)PHYS_TO_VIRT(pdpt[pdpt_i] & ~0xFFF);
+        if (flags & VMM_FLAG_USER) pdpt[pdpt_i] |= (VMM_FLAG_WRITABLE | VMM_FLAG_USER);
+        pd = (uint64_t*)PHYS_TO_VIRT(pdpt[pdpt_i] & VMM_ADDR_MASK);
     }
 
     // 3. Уровень PD -> PT
@@ -199,9 +208,10 @@ int vmm_map_page(uint64_t* phys_pml4, uint64_t virt_addr, uint64_t phys_addr, ui
         pt = (uint64_t*)PHYS_TO_VIRT(phys_pt);
         for (int i = 0; i < 512; i++) pt[i] = 0;
         // В PD пишем физический адрес PT
-        pd[pd_i] = (uint64_t)phys_pt | flags | VMM_FLAG_PRESENT;
+        pd[pd_i] = (uint64_t)phys_pt | dir_flags;
     } else {
-        pt = (uint64_t*)PHYS_TO_VIRT(pd[pd_i] & ~0xFFF);
+        if (flags & VMM_FLAG_USER) pd[pd_i] |= (VMM_FLAG_WRITABLE | VMM_FLAG_USER);
+        pt = (uint64_t*)PHYS_TO_VIRT(pd[pd_i] & VMM_ADDR_MASK);
     }
 
     // 4. Уровень PT -> Физическая страница данных
@@ -319,7 +329,6 @@ void enable_write_combining(void) {
 // выключенных прерываниях — вставала вся система вместе с курсором.
 // Правим записи любого размера на месте: PWT=1, PCD=0, бит PAT=0 -> индекс 1.
 // Возвращает, сколько записей изменено.
-#define VMM_ADDR_MASK 0x000FFFFFFFFFF000ULL
 static int vmm_set_type(uint64_t virt, uint64_t size, int pcd);
 int vmm_set_wc(uint64_t virt, uint64_t size) { return vmm_set_type(virt, size, 0); }
 // UC (PAT3: PCD=1, PWT=1) — для регистров устройств, например LAPIC
@@ -524,4 +533,104 @@ void vmm_unmap_page(uint64_t* phys_pml4, uint64_t va) {
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     if ((cr3 & 0x000FFFFFFFFFF000ULL) == (uint64_t)phys_pml4) __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
     smp_flush_space((uint64_t)phys_pml4);       // у рабочих ядер эта страница ещё в TLB
+}
+
+int vmm_page_present(uint64_t* phys_pml4, uint64_t va) {
+    if (!phys_pml4 || va >= USER_SPACE_END) return 0;
+    uint64_t* pml4 = (uint64_t*)PHYS_TO_VIRT(phys_pml4);
+    uint64_t e = pml4[PML4_INDEX(va)];
+    if (!(e & VMM_FLAG_PRESENT)) return 0;
+    uint64_t p_pdpt = e & VMM_ADDR_MASK;
+    if (p_pdpt >= vmm_dmap_limit()) return 0;
+    uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(p_pdpt);
+    e = pdpt[PDPT_INDEX(va)];
+    if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) return 0;
+    uint64_t p_pd = e & VMM_ADDR_MASK;
+    if (p_pd >= vmm_dmap_limit()) return 0;
+    uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(p_pd);
+    e = pd[PD_INDEX(va)];
+    if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) return 0;
+    uint64_t p_pt = e & VMM_ADDR_MASK;
+    if (p_pt >= vmm_dmap_limit()) return 0;
+    uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(p_pt);
+    return (pt[PT_INDEX(va)] & VMM_FLAG_PRESENT) ? 1 : 0;
+}
+
+// Изменить права доступа диапазона страниц (POSIX mprotect):
+// prot == 0 (PROT_NONE): снимаем VMM_FLAG_USER и VMM_FLAG_WRITABLE, оставляя PRESENT
+//   и физический адрес страницы -> Ring 3 получает #PF (SIGSEGV), данные не теряются!
+// prot & 2 (PROT_WRITE): ставим VMM_FLAG_USER | VMM_FLAG_WRITABLE.
+// иначе (PROT_READ / PROT_EXEC): ставим VMM_FLAG_USER, снимаем VMM_FLAG_WRITABLE.
+int vmm_protect_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages, uint32_t prot) {
+    if (!phys_pml4 || pages == 0 || va >= USER_SPACE_END) return 0;
+    uint64_t* pml4 = (uint64_t*)PHYS_TO_VIRT(phys_pml4);
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    const int cur = (cr3 & VMM_ADDR_MASK) == (uint64_t)phys_pml4;
+    int changed = 0;
+
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t a = (va & ~0xFFFULL) + i * 4096ULL;
+        if (a >= USER_SPACE_END) break;
+        uint64_t e = pml4[PML4_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT)) continue;
+        uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(e & VMM_ADDR_MASK);
+        e = pdpt[PDPT_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) continue;
+        uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(e & VMM_ADDR_MASK);
+        e = pd[PD_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) continue;
+        uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(e & VMM_ADDR_MASK);
+        uint64_t pte = pt[PT_INDEX(a)];
+        if (!(pte & VMM_FLAG_PRESENT)) continue;
+
+        uint64_t new_pte = pte & ~((uint64_t)VMM_FLAG_USER | (uint64_t)VMM_FLAG_WRITABLE);
+        if (prot != 0) {
+            new_pte |= VMM_FLAG_USER;
+            if (prot & 2U) new_pte |= VMM_FLAG_WRITABLE;
+        }
+        if (new_pte != pte) {
+            pt[PT_INDEX(a)] = new_pte;
+            if (cur) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
+            changed++;
+        }
+    }
+    if (changed) smp_flush_space((uint64_t)phys_pml4);
+    return changed;
+}
+
+// Снять отображение и освободить физические страницы (POSIX munmap).
+// Разделяемые страницы (VMM_FLAG_SHARED) только отвязываются, в PMM не отдаются.
+uint64_t vmm_unmap_free_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages) {
+    if (!phys_pml4 || pages == 0 || va >= USER_SPACE_END) return 0;
+    uint64_t* pml4 = (uint64_t*)PHYS_TO_VIRT(phys_pml4);
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    const int cur = (cr3 & VMM_ADDR_MASK) == (uint64_t)phys_pml4;
+    uint64_t freed = 0;
+
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t a = (va & ~0xFFFULL) + i * 4096ULL;
+        if (a >= USER_SPACE_END) break;
+        uint64_t e = pml4[PML4_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT)) continue;
+        uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(e & VMM_ADDR_MASK);
+        e = pdpt[PDPT_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) continue;
+        uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(e & VMM_ADDR_MASK);
+        e = pd[PD_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) continue;
+        uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(e & VMM_ADDR_MASK);
+        uint64_t pte = pt[PT_INDEX(a)];
+        if (!(pte & VMM_FLAG_PRESENT)) continue;
+        pt[PT_INDEX(a)] = 0;
+        if (cur) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
+        if (!(pte & VMM_FLAG_SHARED)) {
+            uint64_t phys = pte & VMM_ADDR_MASK;
+            if (phys) pmm_free_page((void*)phys);
+        }
+        freed++;
+    }
+    if (freed) smp_flush_space((uint64_t)phys_pml4);
+    return freed;
 }

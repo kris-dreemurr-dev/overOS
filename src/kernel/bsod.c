@@ -411,6 +411,17 @@ void default_exception_handler(uint64_t* frame) {
     uint64_t fault_esp = frame[20];
     uint64_t fault_cs  = frame[18];
 
+    // Stage 1: доставка POSIX-сигналов (SIGSEGV/SIGFPE/SIGILL/SIGBUS/SIGTRAP)
+    // в Ring 3, если процесс установил обработчик через rt_sigaction!
+    if ((fault_cs & 3) == 3) {
+        extern int linux_signal_deliver_exception(uint64_t* exc_frame, int exc_no, uint64_t cr2);
+        uint64_t cr2 = 0;
+        if (exc_no == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        if (linux_signal_deliver_exception(frame, exc_no, cr2)) {
+            return;
+        }
+    }
+
     g_exc_frame = frame;
     handle_cpu_exception(exc_no, fault_eip, fault_esp, fault_cs, &frame[17]);
 }

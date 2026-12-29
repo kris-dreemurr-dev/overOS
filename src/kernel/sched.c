@@ -638,6 +638,93 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
     return t;
 }
 
+task_t* sched_spawn_linux_fork(const void* regs_frame, uint64_t child_stack) {
+    task_t* parent = current_task;
+    if (!parent || !regs_frame || !parent->cr3) return NULL;
+
+    uint64_t* child_cr3 = vmm_clone_address_space((uint64_t*)parent->cr3);
+    if (!child_cr3) return NULL;
+
+    void* t_phys = pmm_alloc_page();
+    if (!t_phys) { vmm_destroy_address_space(child_cr3); return NULL; }
+    task_t* t = (task_t*)PHYS_TO_VIRT(t_phys);
+
+    void* kst_phys = pmm_alloc_pages(PROC_KSTACK_SIZE / 4096);
+    if (!kst_phys) { vmm_destroy_address_space(child_cr3); pmm_free_page(t_phys); return NULL; }
+    void* stack = (void*)PHYS_TO_VIRT(kst_phys);
+
+    t->pid = next_pid++;
+    t->state = TASK_READY;
+    t->wait_flags = 0;
+    task_init_um(t);
+    kstrncpy(t->name, parent->name, 16);
+
+    t->parent = parent;
+    t->tty_id = parent->tty_id;
+    t->cr3 = (uint64_t)child_cr3;
+    t->kstack_bottom = (uint64_t)stack;
+    t->mem_size = parent->mem_size;
+    t->heap_start = parent->heap_start;
+    t->heap_end = parent->heap_end;
+    t->is_process = 1;
+    t->is_thread = 0;
+    t->tgid = t->pid;
+    t->uid = parent->uid;
+    t->gid = parent->gid;
+    t->fs_base = parent->fs_base;
+    t->clear_tid_addr = 0;
+    kstrncpy(t->cwd, parent->cwd, sizeof(t->cwd));
+    kstrncpy(t->exe, parent->exe, sizeof(t->exe));
+
+    // Клонируем VFS FD таблицу
+    file_descriptor_t** pfdt = sched_fd_table(parent);
+    for (int fd = 0; fd < MAX_FD; fd++) {
+        t->fd_table[fd] = pfdt ? pfdt[fd] : NULL;
+        if (t->fd_table[fd]) t->fd_table[fd]->ref_count++;
+    }
+
+    // Клонируем Linux-состояние (сигналы и т.п.)
+    extern void linux_abi_fork_clone(int parent_tgid, int child_tgid);
+    int ptgid = (int)(parent->tgid ? parent->tgid : parent->pid);
+    linux_abi_fork_clone(ptgid, (int)t->pid);
+
+    uint64_t* stk = (uint64_t*)((uintptr_t)stack + PROC_KSTACK_SIZE);
+    t->kstack_top = (uint64_t)stk;
+    t->saved_krsp = t->kstack_top;
+    t->in_user = 1;
+
+    stk -= 20; // 20 слов linux_regs_t
+    const uint64_t* src = (const uint64_t*)regs_frame;
+    for (int i = 0; i < 20; i++) stk[i] = src[i];
+    stk[13] = 0; // RAX = 0 в дочернем процессе
+    if (child_stack) stk[18] = child_stack;
+
+    *(--stk) = (uint64_t)thread_child_resume;
+    for (int r = 0; r < 6; r++) *(--stk) = 0;
+    t->rsp = (uint64_t)stk;
+
+    sched_enqueue_task(t);
+    return t;
+}
+
+int sched_has_child(task_t* parent, int target_pid) {
+    if (!parent || !task_list_head) return 0;
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    int found = 0;
+    task_t* c = task_list_head;
+    do {
+        if (c->parent == parent && c->state != TASK_DEAD &&
+            (target_pid <= 0 || (int)c->pid == target_pid)) {
+            found = 1;
+            break;
+        }
+        c = c->next;
+    } while (c != task_list_head);
+    __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+    return found;
+}
+
 void sched_kill_thread_group(uint64_t tgid, uint64_t except_pid) {
     if (!tgid || !task_list_head) return;
     uint64_t fl;

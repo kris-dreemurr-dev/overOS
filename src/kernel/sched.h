@@ -129,6 +129,8 @@ task_t* sched_spawn_process(const char* name, uint64_t cr3, uint64_t mem_size,
                             uint64_t user_entry, uint64_t user_stack_top, uint64_t heap_start);
 task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
                            uint64_t tls, uint64_t parent_tidptr, uint64_t child_tidptr, uint64_t flags);
+task_t* sched_spawn_linux_fork(const void* regs_frame, uint64_t child_stack);
+int     sched_has_child(task_t* parent, int target_pid);
 void    sched_kill_thread_group(uint64_t tgid, uint64_t except_pid);
 file_descriptor_t** sched_fd_table(task_t* t);
 int     sched_wait_child(task_t* child);   // родитель спит до завершения; освобождает всё, возвращает код выхода
