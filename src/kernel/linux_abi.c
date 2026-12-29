@@ -21,6 +21,7 @@
 #include "../memory/pmm.h"
 #include "../memory/vmm.h"
 #include "../drivers/igpu.h"
+#include "../drivers/hda.h"
 
 extern uint32_t timer_ticks;
 extern void sched_sleep_ms(uint32_t ms);
@@ -246,6 +247,8 @@ enum {
     LFD_TIMERFD = 9,
     LFD_INOTIFY = 10,
     LFD_DRM     = 11,
+    LFD_SND_PCM = 12,
+    LFD_SND_CTL = 13,
 };
 
 typedef struct {
@@ -276,6 +279,10 @@ typedef struct {
     uint64_t     ev_counter; // LFD_EVENTFD
     uint32_t     timer_exp;  // LFD_TIMERFD (timer_ticks когда сработает, 0 = выключен)
     uint32_t     timer_int;  // LFD_TIMERFD (интервал в мс)
+    uint32_t     snd_rate;   // LFD_SND_PCM (Гц, по умолчанию 48000)
+    int          snd_ch;     // LFD_SND_PCM (каналы, по умолчанию 2)
+    int          snd_bits;   // LFD_SND_PCM (бит, по умолчанию 16)
+    int          snd_open;   // LFD_SND_PCM (1 = hda_pcm_open вызван)
     int          nonblock;
     int          ep_count;
     epoll_item_t ep_items[EPOLL_MAX_ITEMS];
@@ -384,6 +391,10 @@ static void lfd_free(struct task* me, linux_fd_t* s) {
         if (s->kind == LFD_PIPE_R && p->readers > 0) p->readers--;
         if (s->kind == LFD_PIPE_W && p->writers > 0) p->writers--;
         if (p->readers == 0 && p->writers == 0) p->used = 0;
+    }
+    if (s->kind == LFD_SND_PCM && s->snd_open) {
+        hda_pcm_close((uint64_t)s->pid);
+        s->snd_open = 0;
     }
     s->used = 0;
     s->pid  = 0;
@@ -852,6 +863,19 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
             s->ev_counter += *(const uint64_t*)buf;
             return 8;
         }
+        if (s->kind == LFD_SND_PCM) {
+            uint64_t owner = (uint64_t)task_tgid(me);
+            if (!s->snd_open) {
+                hda_ensure_init();
+                if (hda_pcm_open(s->snd_rate ? s->snd_rate : 48000,
+                                 s->snd_ch ? s->snd_ch : 2,
+                                 s->snd_bits ? s->snd_bits : 16, owner) == 0)
+                    s->snd_open = 1;
+            }
+            if (!s->snd_open) return (int64_t)count; // без HDA (headless QEMU) не роняем игру
+            int w = hda_pcm_write(buf, (uint32_t)(count > 65536 ? 65536 : count), owner);
+            return w >= 0 ? (int64_t)w : (int64_t)count;
+        }
         return -L_EINVAL;
     }
     if ((fd == 1 || fd == 2) && me && me->tty_id == 0 && ipc_lookup("desktop") > 0) {
@@ -895,6 +919,20 @@ static int64_t lsys_open_path(task_t* me, const char* path, uint32_t flags) {
         if (!igpu_available()) return -L_ENOENT;
         linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_DRM);
         if (!s) return -L_EMFILE;
+        return s->fd;
+    }
+    // Stage 4B: ALSA PCM + OSS (/dev/snd/pcmC0D0p, /dev/dsp) и ALSA control (/dev/snd/controlC0)
+    if (me && (str_eq(path, "/dev/snd/pcmC0D0p") || str_eq(path, "/dev/dsp") || str_eq(path, "/dev/audio"))) {
+        linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_SND_PCM);
+        if (!s) return -L_EMFILE;
+        s->snd_rate = 48000; s->snd_ch = 2; s->snd_bits = 16; s->snd_open = 0;
+        hda_ensure_init();
+        return s->fd;
+    }
+    if (me && str_eq(path, "/dev/snd/controlC0")) {
+        linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_SND_CTL);
+        if (!s) return -L_EMFILE;
+        hda_ensure_init();
         return s->fd;
     }
     // Преобразуем Linux-флаги в флаги VFS
@@ -962,6 +1000,99 @@ static int64_t lsys_drm_ioctl(task_t* me, uint64_t req, uint64_t arg) {
         *(uint64_t*)(arg + 0) = bo.size;
         *(uint32_t*)(arg + 8) = bo.handle;
         return 0;
+    }
+    return -L_EINVAL;
+}
+
+// Stage 4B: ALSA PCM / ALSA Control / OSS /dev/dsp ioctl диспетчер поверх src/drivers/hda.c
+static int64_t lsys_snd_ioctl(task_t* me, linux_fd_t* s, uint64_t req, uint64_t arg) {
+    if (!me || !s) return -L_EBADF;
+    uint32_t type = (uint32_t)((req >> 8) & 0xFFU);
+    uint32_t nr   = (uint32_t)(req & 0xFFU);
+    uint64_t owner = (uint64_t)task_tgid(me);
+
+    if (s->kind == LFD_SND_CTL && type == 'U') {
+        if (nr == 0x00 && arg && vmm_user_range_ok(arg, 4)) { // SNDRV_CTL_IOCTL_PVERSION
+            *(int32_t*)arg = 0x00020009;
+            return 0;
+        }
+        if (nr == 0x01 && arg && vmm_user_range_ok(arg, 376)) { // SNDRV_CTL_IOCTL_CARD_INFO
+            bzero_local((void*)arg, 376);
+            uint8_t* b = (uint8_t*)arg;
+            *(int32_t*)(b + 0) = 0; // card 0
+            copy_cstr((char*)(b + 8),  "overOSHDA", 16);
+            copy_cstr((char*)(b + 24), "HDA-Intel", 16);
+            copy_cstr((char*)(b + 40), "overOS Intel HDA", 32);
+            return 0;
+        }
+        return 0;
+    }
+    if (s->kind == LFD_SND_PCM) {
+        if (type == 'P') { // OSS /dev/dsp ioctls
+            if (nr == 0x05 && arg && vmm_user_range_ok(arg, 4)) { // SNDCTL_DSP_SETFMT
+                *(int32_t*)arg = 0x10; s->snd_bits = 16; return 0;
+            }
+            if (nr == 0x06 && arg && vmm_user_range_ok(arg, 4)) { // SNDCTL_DSP_CHANNELS
+                int ch = *(int32_t*)arg;
+                s->snd_ch = (ch == 1 || ch == 2) ? ch : 2;
+                *(int32_t*)arg = s->snd_ch;
+                return 0;
+            }
+            if (nr == 0x02 && arg && vmm_user_range_ok(arg, 4)) { // SNDCTL_DSP_SPEED
+                int r = *(int32_t*)arg;
+                s->snd_rate = (r >= 8000 && r <= 96000) ? (uint32_t)r : 48000U;
+                *(int32_t*)arg = (int32_t)s->snd_rate;
+                return 0;
+            }
+            if (nr == 0x0C && arg && vmm_user_range_ok(arg, 16)) { // SNDCTL_DSP_GETOSPACE
+                int32_t* o = (int32_t*)arg;
+                o[0] = 8; o[1] = 8; o[2] = 4096; o[3] = 32768;
+                return 0;
+            }
+            if (nr == 0x00 && s->snd_open) { hda_pcm_flush(owner); return 0; } // SNDCTL_DSP_RESET
+            return 0;
+        }
+        if (type == 'A') { // ALSA PCM ioctls
+            if (nr == 0x00 && arg && vmm_user_range_ok(arg, 4)) { // SNDRV_PCM_IOCTL_PVERSION
+                *(int32_t*)arg = 0x0002000F;
+                return 0;
+            }
+            if (nr == 0x01 && arg && vmm_user_range_ok(arg, 288)) { // SNDRV_PCM_IOCTL_INFO
+                bzero_local((void*)arg, 288);
+                uint8_t* b = (uint8_t*)arg;
+                copy_cstr((char*)(b + 16), "overOS HDA", 64);
+                copy_cstr((char*)(b + 80), "Intel HDA PCM", 80);
+                *(uint32_t*)(b + 208) = 1; // subdevices_count
+                *(uint32_t*)(b + 212) = 1; // subdevices_avail
+                return 0;
+            }
+            if (nr == 0x11) { // SNDRV_PCM_IOCTL_HW_PARAMS
+                if (!s->snd_open && hda_pcm_open(s->snd_rate, s->snd_ch, s->snd_bits, owner) == 0)
+                    s->snd_open = 1;
+                return 0;
+            }
+            if (nr == 0x43 && s->snd_open) { hda_pcm_flush(owner); return 0; } // DROP
+            if (nr == 0x50 && arg && vmm_user_range_ok(arg, 24)) { // SNDRV_PCM_IOCTL_WRITEI_FRAMES
+                typedef struct { int64_t result; void* buf; uint64_t frames; } snd_xferi_t;
+                snd_xferi_t* x = (snd_xferi_t*)arg;
+                uint32_t fb = (uint32_t)(s->snd_ch * (s->snd_bits / 8));
+                if (!fb) fb = 4;
+                uint64_t bytes = x->frames * fb;
+                if (bytes && x->buf && vmm_user_range_ok((uint64_t)x->buf, bytes)) {
+                    if (!s->snd_open && hda_pcm_open(s->snd_rate, s->snd_ch, s->snd_bits, owner) == 0)
+                        s->snd_open = 1;
+                    if (s->snd_open) {
+                        int w = hda_pcm_write(x->buf, (uint32_t)(bytes > 65536 ? 65536 : bytes), owner);
+                        x->result = (w >= 0) ? (int64_t)(w / (int)fb) : (int64_t)x->frames;
+                    } else {
+                        x->result = (int64_t)x->frames;
+                    }
+                    return 0;
+                }
+                return -L_EFAULT;
+            }
+            return 0;
+        }
     }
     return -L_EINVAL;
 }
@@ -1275,6 +1406,18 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 6: { // lstat(path, statbuf)
             if (!vmm_user_str_ok(a1, 256) || !vmm_user_range_ok(a2, 144)) return -L_EFAULT;
             const char* path = (const char*)a1;
+            if (str_eq(path, "/dev/snd/pcmC0D0p") || str_eq(path, "/dev/snd/controlC0") || str_eq(path, "/dev/dsp")) {
+                fill_linux_stat((void*)a2, hash_path_ino(path), 0020666, 0);
+                return 0;
+            }
+            if (str_eq(path, "/dev/snd")) {
+                fill_linux_stat((void*)a2, hash_path_ino(path), 0040755, 0);
+                return 0;
+            }
+            if ((str_eq(path, "/dev/dri/renderD128") || str_eq(path, "/dev/dri/card0")) && igpu_available()) {
+                fill_linux_stat((void*)a2, hash_path_ino(path), 0020666, 0);
+                return 0;
+            }
             fs_lock();
             int is_d = fs_dir_exists(path);
             int ex = is_d || fs_file_exists(path);
@@ -1440,6 +1583,8 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if ((int)a1 >= LINUX_FD_BASE) {
                 linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
                 if (s && s->kind == LFD_DRM) return lsys_drm_ioctl(me, a2, a3);
+                if (s && (s->kind == LFD_SND_PCM || s->kind == LFD_SND_CTL))
+                    return lsys_snd_ioctl(me, s, a2, a3);
                 return -L_EINVAL;
             }
             return vfs_sys_ioctl((int)a1, a2, a3);

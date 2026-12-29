@@ -32,6 +32,8 @@ extern uint16_t screen_height;
 #define GNAME_OUTPUT        5
 #define GNAME_SUBCOMPOSITOR 6
 #define GNAME_DATA_DEV_MGR  7
+#define GNAME_REL_PTR_MGR   8
+#define GNAME_PTR_CONSTR    9
 
 typedef struct {
     uint32_t id;
@@ -65,6 +67,10 @@ typedef struct {
     uint32_t output_id;
     uint32_t pointer_id;
     uint32_t keyboard_id;
+    uint32_t rel_ptr_mgr_id;    // zwp_relative_pointer_manager_v1
+    uint32_t rel_ptr_id;        // zwp_relative_pointer_v1
+    uint32_t ptr_constr_id;     // zwp_pointer_constraints_v1
+    uint32_t locked_ptr_id;     // zwp_locked_pointer_v1
     uint32_t surface_id;        // wl_surface привязанный к xdg_surface (главное окно!)
     uint32_t xdg_surf_id;
     uint32_t toplevel_id;
@@ -358,6 +364,8 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             emit_global(c, GNAME_OUTPUT,        "wl_output",        2);
             emit_global(c, GNAME_SUBCOMPOSITOR, "wl_subcompositor", 1);
             emit_global(c, GNAME_DATA_DEV_MGR,  "wl_data_device_manager", 3);
+            emit_global(c, GNAME_REL_PTR_MGR,   "zwp_relative_pointer_manager_v1", 1);
+            emit_global(c, GNAME_PTR_CONSTR,    "zwp_pointer_constraints_v1", 1);
         }
         return;
     }
@@ -389,8 +397,43 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
                 emit_output_info(c, new_id);
             } else if (name == GNAME_DATA_DEV_MGR) {
                 c->csd = 1; // тулкиты с буфером обмена (Qt6/GTK3/Telegram) рисуют свою шапку (CSD)
+            } else if (name == GNAME_REL_PTR_MGR) {
+                c->rel_ptr_mgr_id = new_id;
+            } else if (name == GNAME_PTR_CONSTR) {
+                c->ptr_constr_id = new_id;
             }
         }
+        return;
+    }
+
+    // Stage 4: zwp_relative_pointer_manager_v1 (op 1 = get_relative_pointer(id, pointer))
+    if (c->rel_ptr_mgr_id && obj == c->rel_ptr_mgr_id) {
+        if (op == 1 && pay_len >= 4) c->rel_ptr_id = w[0];
+        return;
+    }
+    if (c->rel_ptr_id && obj == c->rel_ptr_id && op == 0) { // destroy
+        c->rel_ptr_id = 0;
+        return;
+    }
+
+    // Stage 4: zwp_pointer_constraints_v1 (op 1 = lock_pointer(id, surface, pointer, region, lifetime))
+    if (c->ptr_constr_id && obj == c->ptr_constr_id) {
+        if (op == 1 && pay_len >= 4) {
+            c->locked_ptr_id = w[0];
+            if (c->desktop_pid > 0 && c->win_id >= 0) {
+                wp_grab_t gr = { WP_GRAB, c->win_id, 1 };
+                ipc_send(wl_leader(me), c->desktop_pid, &gr, sizeof(gr));
+            }
+            emit_event_hdr(c, c->locked_ptr_id, 0, 8); // zwp_locked_pointer_v1.locked
+        }
+        return;
+    }
+    if (c->locked_ptr_id && obj == c->locked_ptr_id && op == 0) { // destroy (unlock!)
+        if (c->desktop_pid > 0 && c->win_id >= 0) {
+            wp_grab_t gr = { WP_GRAB, c->win_id, 0 };
+            ipc_send(wl_leader(me), c->desktop_pid, &gr, sizeof(gr));
+        }
+        c->locked_ptr_id = 0;
         return;
     }
 
@@ -592,6 +635,36 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
                 c->last_buttons = ev->buttons;
             }
             emit_event_hdr(c, c->pointer_id, 5, 8); // wl_pointer.frame
+        } else if (type == WP_EV_MOTION && m.len >= sizeof(wp_motion_t)) {
+            const wp_motion_t* ev = (const wp_motion_t*)m.data;
+            if (c->rel_ptr_id && (ev->dx || ev->dy)) {
+                uint64_t utime = (uint64_t)now * 1000ULL;
+                emit_event_hdr(c, c->rel_ptr_id, 0, 32); // zwp_relative_pointer_v1.relative_motion
+                out_push_u32(c, (uint32_t)(utime >> 32));
+                out_push_u32(c, (uint32_t)(utime & 0xFFFFFFFFU));
+                out_push_u32(c, (uint32_t)(ev->dx << 8));
+                out_push_u32(c, (uint32_t)(ev->dy << 8));
+                out_push_u32(c, (uint32_t)(ev->dx << 8));
+                out_push_u32(c, (uint32_t)(ev->dy << 8));
+            }
+            if (c->pointer_id) {
+                int32_t diff = ev->buttons ^ c->last_buttons;
+                static const uint32_t btn_codes[3] = { 272, 273, 274 };
+                for (int b = 0; b < 3; b++) {
+                    if (diff & (1 << b)) {
+                        emit_event_hdr(c, c->pointer_id, 3, 24);
+                        out_push_u32(c, ++c->serial);
+                        out_push_u32(c, now);
+                        out_push_u32(c, btn_codes[b]);
+                        out_push_u32(c, (ev->buttons & (1 << b)) ? 1U : 0U);
+                    }
+                }
+                c->last_buttons = ev->buttons;
+                emit_event_hdr(c, c->pointer_id, 5, 8); // wl_pointer.frame
+            }
+        } else if (type == WP_EV_GRAB && m.len >= sizeof(wp_grab_t) && c->locked_ptr_id) {
+            const wp_grab_t* ev = (const wp_grab_t*)m.data;
+            emit_event_hdr(c, c->locked_ptr_id, ev->on ? 0 : 1, 8); // locked(0) / unlocked(1)
         } else if (type == WP_EV_SCROLL && m.len >= sizeof(wp_scroll_t) && c->pointer_id) {
             const wp_scroll_t* ev = (const wp_scroll_t*)m.data;
             emit_event_hdr(c, c->pointer_id, 4, 20); // wl_pointer.axis
