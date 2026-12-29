@@ -119,13 +119,3 @@ make install                          # записать образ на реа�
 ```
 
 ---
-
-## 5. Текущий статус и дорожная карта
-
-**Реализовано:** higher-half x86_64 ядро, Ring 3, вытесняющая многозадачность, per-task TLS (`FS_BASE`), AP-ядра SMP, UNIX DAC + OOBE, USB 2/3 (EHCI/xHCI), FAT32 LFN + hot-plug, Intel Haswell 3D iGPU, перезагружаемые `net.drv`/`audio.drv`, Wayland-подобный композитор, FFmpeg 7.1, браузер `overWeb`, `overCraft`, а также **Linux x86_64 ELF64 (static-PIE + динамический `PT_INTERP` / `ld-linux-x86-64.so.2` + файловый `mmap` + Wayland-мост)**.
-
-**Следующие этапы развития:**
-* **Этап 2 (Linux ABI):** многопоточность `clone(CLONE_THREAD)` + полноценный `futex` и проброс POSIX TCP/UDP-сокетов (`AF_INET`/`AF_INET6`) поверх `net.drv`.
-* **Этап 3 (Wayland):** ввод (`wl_seat`: `wl_keyboard` + `wl_pointer`), `wl_output`, буфер обмена и `xdg_popup` для сложных GUI-тулкитов.
-* **ФС и накопители:** драйверы NVMe / SATA AHCI и нативная POSIX-ФС (ext2/ext4) с симлинками и правами в inode.
-* **Загрузка:** поддержка UEFI-загрузки (помимо Legacy BIOS / CSM).
