@@ -10,7 +10,7 @@ CRT0_SRC  := $(firstword $(wildcard ../../../asm/crt0.asm ../../asm/crt0.asm ../
 
 CFLAGS    := -m64 -std=gnu99 -O2 -ffreestanding -fno-pic -fno-pie \
              -fno-stack-protector -fno-builtin -mcmodel=large -Wall -Wextra \
-             -DDOOMGENERIC -Idoomgeneric -I. -I../../../lib
+             -DDOOMGENERIC -Idoomgeneric -I. -I../../../libs -I../../../libs/common
 
 # Исходники из корня DOOM и из подпапки doomgeneric
 SRCS_ROOT := $(wildcard *.c)
@@ -47,7 +47,7 @@ doom.elf: $(ALL_OBJS)
 	$(LD) -m elf_x86_64 -T doom.ld $(ALL_OBJS) $(LIBGCC) -o doom.elf
 
 DOOM.PRG: doom.elf
-	python3 ../../../../tools/elf2prg.py doom.elf DOOM.PRG
+	python3 ../../../../tools/elf2prg.py doom.elf DOOM.PRG --desktop --icon icon.svg --name "DOOM" --app doom
 	@echo "========================================="
 	@echo "  SUCCESS: overOS 64-bit DOOM.PRG ready!  "
 	@echo "========================================="

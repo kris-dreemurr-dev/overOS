@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "config.h"
 #include "sched.h"
+#include "notify.h"
+#include "lib_loader.h"
 
 volatile jit_crash_guard_t g_jit_guard = { 0, 0, 0 };
 
@@ -13,6 +15,7 @@ extern void kputs(const char* str, uint32_t color);
 extern void kputc(char c, uint32_t color);
 extern void flush_buffer(void);
 extern uint8_t inb(uint16_t port);
+extern void outb(uint16_t port, uint8_t val);
 extern void sleep_ms(uint32_t ms);
 
 static void bsod_print_num(int val) {
@@ -70,6 +73,7 @@ static const char* get_exception_name(int exc_no) {
 }
 
 void show_bsod(const char* reason, uint32_t error_code, int exc_no, uint64_t fault_eip, uint64_t fault_esp) {
+    __asm__ volatile("cli");
     uint64_t r_rax = 0, r_rbx = 0, r_rcx = 0, r_rdx = 0, r_rsi = 0, r_rdi = 0, r_rbp = 0;
     uint64_t r_r8 = 0,  r_r9 = 0,  r_r10 = 0, r_r11 = 0, r_r12 = 0, r_r13 = 0, r_r14 = 0, r_r15 = 0;
     uint64_t rflags = 0;
@@ -214,17 +218,79 @@ void show_bsod(const char* reason, uint32_t error_code, int exc_no, uint64_t fau
         kputs("  [INVALID RSP ADDRESS]\n", 0xFF5555);
     }
 
-    kputs("\n  FATAL KERNEL CRASH. System halted.", 0xFF5555);
+    kputs("\n  FATAL KERNEL CRASH. System halted. Press [R] to reboot.", 0xFF5555);
 
     flush_buffer();
 
     while (inb(0x64) & 1) inb(0x60);
     while (1) {
-        if (inb(0x64) & 1) {
-            uint8_t sc = inb(0x60);
-            if (!(sc & 0x80)) break;
+        uint8_t st = inb(0x64);
+        if (st & 1) {
+            uint8_t data = inb(0x60);
+            // Игнорируем пакеты мыши (бит 0x20) — иначе движение мыши выходило из BSOD!
+            if (!(st & 0x20) && data == 0x13) { // 'R' — перезагрузка
+                outb(0x64, 0xFE);
+            }
         }
+        __asm__ volatile("pause");
     }
+}
+
+
+// ---------------------------------------------------------------- отчёт о падении
+static int cr_put(char* b, int p, int max, const char* s) {
+    while (*s && p < max - 1) b[p++] = *s++;
+    b[p] = 0;
+    return p;
+}
+static int cr_hex(char* b, int p, int max, uint64_t v) {
+    char t[20]; int n = 0;
+    do { t[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v && n < 16);
+    p = cr_put(b, p, max, "0x");
+    while (n && p < max - 1) b[p++] = t[--n];
+    b[p] = 0;
+    return p;
+}
+static const char* cr_base(const char* path) {
+    const char* b = path;
+    for (const char* q = path; *q; q++) if (*q == '/') b = q + 1;
+    return b;
+}
+
+void crash_report(uint64_t pid, int exc_no, uint64_t rip, uint64_t cr2, int worker) {
+    task_t* t = sched_find_task(pid);
+    const char* name = t ? (t->exe[0] ? cr_base(t->exe) : t->name) : "?";
+    char body[200];
+    int p = 0;
+    p = cr_put(body, p, sizeof body, get_exception_name(exc_no));
+    p = cr_put(body, p, sizeof body, worker ? " на рабочем ядре, " : ", ");
+    const char* lib; uint64_t off;
+    if (lib_where(pid, rip, &lib, &off)) {
+        p = cr_put(body, p, sizeof body, cr_base(lib));
+        p = cr_put(body, p, sizeof body, "+");
+        p = cr_hex(body, p, sizeof body, off);
+    } else {
+        p = cr_put(body, p, sizeof body, "RIP ");
+        p = cr_hex(body, p, sizeof body, rip);
+    }
+    if (exc_no == 14) {
+        p = cr_put(body, p, sizeof body, ", адрес ");
+        p = cr_hex(body, p, sizeof body, cr2);
+    }
+    char title[64];
+    int q = cr_put(title, 0, sizeof title, name);
+    cr_put(title, q, sizeof title, " завершилась с ошибкой");
+
+    kputs("  [crash] ", 0xFF5555);
+    kputs(title, 0xFFFFFF);
+    kputs(": ", 0xFFFFFF);
+    kputs(body, 0xFFFF55);
+    kputs("\n", 0xFFFFFF);
+
+    knotify_t n;
+    knotify_fill(&n, "dialog-warning", title, body);
+    n.timeout_s = 30;
+    knotify_post(&n);
 }
 
 // Проба MSR: регистр может отсутствовать, и тогда rdmsr/wrmsr даёт #GP. Ядро
@@ -233,6 +299,8 @@ void show_bsod(const char* reason, uint32_t error_code, int exc_no, uint64_t fau
 // байта: 0F 32 и 0F 30) и помечает попытку неудачной.
 volatile int g_msr_probe = 0;
 volatile int g_msr_fault = 0;
+
+static const uint64_t* g_exc_frame = 0;
 
 void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, uint64_t fault_cs,
                           uint64_t* rip_slot) {
@@ -259,6 +327,13 @@ void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, ui
         kputs("   Fault RSP: ", 0x55FFFF);
         bsod_print_hex64(fault_esp);
         kputs("\n", 0xFFFFFF);
+        if (g_exc_frame) {
+            kputs("  * ERR=", 0xAAAAAA); bsod_print_hex64(g_exc_frame[16]);
+            kputs(" RDI=", 0xAAAAAA); bsod_print_hex64(g_exc_frame[9]);
+            kputs(" RSI=", 0xAAAAAA); bsod_print_hex64(g_exc_frame[10]);
+            kputs(" RDX=", 0xAAAAAA); bsod_print_hex64(g_exc_frame[11]);
+            kputs("\n", 0xFFFFFF);
+        }
 
         kputs("  * Action:    Process terminated. Safely returning to kernel shell.\n\n", 0x55FF55);
         flush_buffer();
@@ -271,6 +346,9 @@ void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, ui
         // код через wait()/waitpid().
         task_t* t = sched_get_current_task();
         if (t && t->is_process) {
+            uint64_t cr2;
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+            crash_report(t->pid, exc_no, fault_eip, cr2, 0);
             sched_exit_current(-1);
         }
         return_from_user_mode(-1);   // страховка: недостижимо для настоящих процессов
@@ -299,5 +377,6 @@ void default_exception_handler(uint64_t* frame) {
     uint64_t fault_esp = frame[20];
     uint64_t fault_cs  = frame[18];
 
+    g_exc_frame = frame;
     handle_cpu_exception(exc_no, fault_eip, fault_esp, fault_cs, &frame[17]);
 }

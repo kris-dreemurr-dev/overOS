@@ -139,7 +139,9 @@ vfs_node_t* vfs_resolve_path(const char* path) {
     kstrncpy(node->name, path, sizeof(node->name));
     node->type = VFS_FILE;
     node->ops = &g_fat32_ops;
-    node->size = 0;
+    fs_lock();
+    node->size = fs_file_size(path);
+    fs_unlock();
     return node;
 }
 

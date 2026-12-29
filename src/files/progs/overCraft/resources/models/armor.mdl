@@ -1,0 +1,31 @@
+# Броня поверх Стива: части вращаются вокруг тех же точек, что части тела
+# (game/entity.cpp берёт их позу по имени), и чуть «раздуты» (последнее
+# число коробки), как слои брони Minecraft. Рисуется только надетое
+texture 64 64
+
+part helmet 0 24 0
+box -4 24 -4  8 8 8  0 0  1
+
+part chest 0 24 0
+box -4 12 -2  8 12 4  16 16  1
+
+part right_sleeve 6 22 0
+box 4 12 -2  4 12 4  40 16  1
+
+part left_sleeve -6 22 0
+box -8 12 -2  4 12 4  40 16  1
+
+part belt 0 24 0
+box -4 12 -2  8 5 4  16 32  0.5
+
+part right_pants 2 12 0
+box 0 3 -2  4 9 4  0 32  0.5
+
+part left_pants -2 12 0
+box -4 3 -2  4 9 4  0 32  0.5
+
+part right_boot 2 12 0
+box 0 0 -2  4 4 4  0 16  1
+
+part left_boot -2 12 0
+box -4 0 -2  4 4 4  0 16  1

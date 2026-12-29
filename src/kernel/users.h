@@ -2,6 +2,7 @@
 #define USERS_H
 
 #include <stdint.h>
+#include "config.h"
 
 // =============================================================================
 // Пользователи и права доступа (DAC), UNIX-way
@@ -21,7 +22,7 @@
 
 #define USER_NAME_MAX 32
 #define USER_PATH_MAX 64
-#define PERM_PATH_MAX 128
+#define PERM_PATH_MAX OV_PATH_MAX
 
 typedef struct {
     char name[USER_NAME_MAX];

@@ -555,6 +555,46 @@ void window_toggle_max(window_t* w) {
     proto_send(w, &e, sizeof(e));
 }
 
+// Экран сменил размер: развёрнутые окна — на весь новый экран, остальные —
+// внутрь него (окно больше экрана ужимается, если умеет менять размер)
+void window_screen_changed(void) {
+    int n = 0;
+    window_t* list = window_get_list(&n);
+    int sw = (int)g_screen_w, avail = (int)g_screen_h - TASKBAR_HEIGHT - TITLE_BAR_HEIGHT;
+    for (int i = 0; i < n; i++) {
+        window_t* w = &list[i];
+        if (!w->is_open && !w->is_minimized) continue;
+        int resizable = w->proto && (w->flags & WP_FLAG_RESIZABLE);
+        if (w->maximized && resizable) {
+            w->want_w = sw; w->want_h = avail;
+            w->want_x = 0; w->want_y = 0;
+            w->want_max = 1;
+            wp_resize_t e = { WP_EV_RESIZE, w->id, sw, avail };
+            proto_send(w, &e, sizeof(e));
+            continue;
+        }
+        int nw = w->w, nh = w->h;
+        if (resizable && (nw > sw || nh > avail)) {
+            if (nw > sw) nw = sw;
+            if (nh > avail) nh = avail;
+            w->want_w = nw; w->want_h = nh;
+            w->want_x = 0; w->want_y = 0;
+            w->want_max = 0;
+            wp_resize_t e = { WP_EV_RESIZE, w->id, nw, nh };
+            proto_send(w, &e, sizeof(e));
+        }
+        if (w->x + nw > sw) w->x = sw - nw;
+        if (w->y + nh > avail) w->y = avail - nh;
+        if (w->x < 0) w->x = 0;
+        if (w->y < 0) w->y = 0;
+        // Позиция для «вернуть из развёрнутого» тоже должна быть на экране
+        if (w->rest_x + w->rest_w > sw) w->rest_x = sw - w->rest_w;
+        if (w->rest_y + w->rest_h > avail) w->rest_y = avail - w->rest_h;
+        if (w->rest_x < 0) w->rest_x = 0;
+        if (w->rest_y < 0) w->rest_y = 0;
+    }
+}
+
 // Клиент прислал буфер нового размера — переключаемся на него
 void window_apply_resize(window_t* w, int shm_id, int nw, int nh) {
     if (!w || nw <= 0 || nh <= 0) return;
@@ -738,6 +778,15 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
     }
 
     return 0;
+}
+
+// Правая и средняя кнопка: окну протокола под курсором (левая идёт через
+// window_handle_mouse). Без этого программа без захвата мыши не видела ПКМ —
+// а экрану инвентаря overCraft нужен курсор рабочего стола и обе кнопки
+void window_post_buttons(int mx, int my, int buttons) {
+    window_t* w = window_at(mx, my);
+    if (!w || !w->proto || my < w->y + TITLE_BAR_HEIGHT) return;
+    proto_mouse(w, WP_MOUSE_BTN, mx, my, buttons);
 }
 
 // Колесо мыши: окну под курсором (если это внешнее окно)

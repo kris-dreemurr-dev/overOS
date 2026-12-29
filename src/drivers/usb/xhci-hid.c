@@ -104,10 +104,20 @@ int xhci_hid_attach(xhci_dev_t* d) {
     for (int i = 0; i < d->hid_n; i++) {
         xhci_hid_t* h = &d->hid[i];
         if (!h->ring) continue;
-        // Загрузочный протокол: отчёт фиксированного вида, без разбора дескриптора.
+        // Клавиатура — загрузочный протокол: отчёт фиксированного вида. Мышь —
+        // обычный (report), если удалось разобрать её дескриптор отчёта: в
+        // загрузочном отчёте колеса нет, и прокрутка на настоящей мыши не
+        // работала. Не разобрался — тоже загрузочный, без колеса, как раньше.
         // SET_IDLE(0): присылать отчёт только при изменениях. Ошибки не страшны —
-        // часть мышей эти запросы не знает и всё равно шлёт загрузочные отчёты
-        xhci_control_nodata(d, 0x21, 0x0B, 0, h->iface);
+        // часть мышей эти запросы не знает и всё равно шлёт отчёты
+        int report = 0;
+        h->layout.ok = 0;
+        if (h->proto == 2 && h->rdesc_len >= 8) {
+            uint16_t n = h->rdesc_len > 4096 ? 4096 : h->rdesc_len;
+            int got = xhci_control_in(d, 0x81, 6, 0x2200, h->iface, n, h->buf_phys);
+            if (got > 0 && hid_parse_mouse(h->buf, got, &h->layout)) report = 1;
+        }
+        xhci_control_nodata(d, 0x21, 0x0B, report ? 1 : 0, h->iface);
         xhci_control_nodata(d, 0x21, 0x0A, 0, h->iface);
         h->kb = h->proto == 1 ? hid_kbd_alloc() : -1;
         if (h->proto == 2) hid_mouse_count(1);
@@ -170,6 +180,7 @@ void xhci_hid_service(void) {
         int len = left <= want ? (int)(want - left) : 0;
         const uint8_t* r = h->buf + (idx % 64) * 64;
         if (h->proto == 1) hid_kbd_report(h->kb, r, len);
+        else if (h->layout.ok) hid_mouse_report_ex(&h->layout, r, len);
         else hid_mouse_report(r, len);
         queue_one(h);                              // взамен принятой
         xhci_doorbell(slot, (uint32_t)h->dci);

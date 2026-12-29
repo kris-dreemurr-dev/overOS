@@ -2,6 +2,7 @@
 #define TTY_H
 
 #include <stdint.h>
+#include "config.h"
 #include <stddef.h>
 
 #define MAX_TTYS 6   // tty1..tty6, как в Linux (их показывает экран, Alt+F1..F6)
@@ -41,7 +42,7 @@ typedef struct {
     char cmd_hist[TTY_HIST_CMDS][TTY_CMD_MAX];
     int  cmd_total;              // сколько команд было всего (для нумерации)
     int  hist_on;                // копить ли историю (включает оболочка)
-    char current_path[128];
+    char current_path[OV_PATH_MAX];
     uint32_t bg_color;   
     int gfx_mode;        
     int fg_pid;   // PID процесса-владельца этого TTY (-1 = нет), для Ctrl+C

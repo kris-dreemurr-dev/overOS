@@ -8,7 +8,7 @@ CRT0_SRC  := $(firstword $(wildcard ../../../asm/crt0.asm ../../asm/crt0.asm ../
 # Флаги компиляции из вашего Doom
 CFLAGS    := -m64 -std=gnu99 -O2 -ffreestanding -fno-pic -fno-pie \
              -fno-stack-protector -fno-builtin -mcmodel=large -Wall -Wextra \
-             -Iquakegeneric -I. -I../../../lib
+             -Iquakegeneric -I. -I../../../libs -I../../../libs/common
 
 # Ищем исходники Quake
 SRCS_ROOT := $(wildcard *.c)
@@ -41,7 +41,7 @@ quake.elf: $(ALL_OBJS)
 	$(LD) -m elf_x86_64 -T quake.ld $(ALL_OBJS) $(LIBGCC) -o quake.elf #
 
 QUAKE.PRG: quake.elf
-	python3 ../../../../tools/elf2prg.py quake.elf QUAKE.PRG #
+	python3 ../../../../tools/elf2prg.py quake.elf QUAKE.PRG --desktop --icon icon.svg --name "Quake" --app quake
 	@echo "========================================="
 	@echo "  SUCCESS: overOS 64-bit QUAKE.PRG ready!"
 	@echo "========================================="

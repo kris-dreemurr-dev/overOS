@@ -27,7 +27,7 @@ void HandAnim::update(float dt, uint16_t held) {
 
 namespace hand {
 
-void draw(ov::Renderer& r, const Model& steve, const Player& p, const HandAnim& a) {
+void draw(ov::Renderer& r, const Model& steve, const Player& p, const HandAnim& a, float light) {
     const float PI = ov::PI;
     float s = a.swing_value();
     float ss = ov::sqrt(s);
@@ -49,7 +49,7 @@ void draw(ov::Renderer& r, const Model& steve, const Player& p, const HandAnim& 
                  Mat4::rotateX(1.95f - ov::sin(s * s * PI) * 0.6f) *
                  Mat4::rotateZ(0.10f) *
                  Mat4::scale(1.0f / 16.0f);
-        r.drawOverlay(steve.part(ra).mesh, m);
+        r.drawOverlayLit(steve.part(ra).mesh, m, light);
         return;
     }
     // Еда: предмет к центру и мелко качается
@@ -61,14 +61,14 @@ void draw(ov::Renderer& r, const Model& steve, const Player& p, const HandAnim& 
     Vec3 at = Vec3(0.44f + bob_x, -0.32f + bob_y - drop, -0.80f) + sw + eat;
     float nod = -ov::sin(ss * PI) * 1.0f;                      // взмах наклоняет предмет вниз
     Mat4 m;
-    if (item_is_block(a.shown)) {
+    if (item_is_block(a.shown) && BLOCKS[a.shown].shape == SHAPE_CUBE) {
         m = Mat4::translate(at) * Mat4::rotateX(0.38f + nod * 0.6f) * Mat4::rotateY(0.785f) * Mat4::scale(0.30f);
     } else {
         // Плоский предмет: ребром к камере, наклонён вперёд, как в руке
         m = Mat4::translate(at + Vec3(0.04f, 0.06f, 0)) * Mat4::rotateX(nod) * Mat4::rotateY(-1.25f) *
             Mat4::rotateZ(0.42f) * Mat4::scale(0.60f);
     }
-    r.drawOverlay(shapes::held(a.shown), m);
+    r.drawOverlayLit(shapes::held(a.shown), m, light);
 }
 
 } // namespace hand

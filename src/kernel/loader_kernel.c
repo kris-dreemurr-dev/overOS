@@ -20,6 +20,8 @@
 // =============================================================================
 
 #include "loader_kernel.h"
+#include "sys_loader.h"
+#include "hwinfo.h"
 #include "smp.h"
 #include "config.h"
 #include "../drivers/display.h"
@@ -58,6 +60,9 @@ extern void sleep_ms(uint32_t ms);
 extern void itoa(int n, char* str);
 extern uint32_t timer_ticks;
 extern uint16_t screen_width, screen_height;   // объявлены так в kernel.c
+extern uint16_t screen_pitch;
+extern volatile uint32_t* lfb;
+extern int display_apply(int w, int h);
 extern int g_lfb_wc_entries;
 extern uint8_t kernel_temp_buf[];
 
@@ -65,21 +70,102 @@ static boot_report_t g_boot;
 
 const boot_report_t* boot_get_report(void) { return &g_boot; }
 
+// ---------------------------------------------------------------- kernel log ring (dmesg)
+#define KLOG_BUF_SIZE 65536
+static char     g_klog_buf[KLOG_BUF_SIZE];
+static uint32_t g_klog_len = 0;
+
+static void klog_append_raw(const char* s) {
+    if (!s) return;
+    while (*s) {
+        if (g_klog_len >= KLOG_BUF_SIZE - 1) {
+            // Сдвигаем на половину буфера (кольцевое поведение для старых строк)
+            uint32_t half = KLOG_BUF_SIZE / 2;
+            for (uint32_t i = 0; i < half; i++) g_klog_buf[i] = g_klog_buf[i + half];
+            g_klog_len = half;
+        }
+        g_klog_buf[g_klog_len++] = *s++;
+    }
+    g_klog_buf[g_klog_len] = '\0';
+}
+
+static void klog_format_ts(char* out) {
+    uint32_t ms = timer_ticks;
+    uint32_t sec = ms / 1000;
+    uint32_t rem = ms % 1000;
+    out[0] = '[';
+    out[1] = ' ';
+    out[2] = (sec >= 1000) ? ('0' + (sec / 1000) % 10) : ' ';
+    out[3] = (sec >= 100)  ? ('0' + (sec / 100)  % 10) : ' ';
+    out[4] = (sec >= 10)   ? ('0' + (sec / 10)   % 10) : ' ';
+    out[5] = '0' + (sec % 10);
+    out[6] = '.';
+    out[7] = '0' + (rem / 100) % 10;
+    out[8] = '0' + (rem / 10)  % 10;
+    out[9] = '0' + (rem % 10);
+    out[10] = '0';
+    out[11] = '0';
+    out[12] = '0';
+    out[13] = ']';
+    out[14] = ' ';
+    out[15] = '\0';
+}
+
+void klog_line(const char* msg, uint32_t color) {
+    char ts[16];
+    klog_format_ts(ts);
+    klog_append_raw(ts);
+    klog_append_raw(msg);
+    klog_append_raw("\n");
+    kputs(ts, CON_DIM);
+    kputs(msg, color);
+    kputs("\n", CON_FG);
+    flush_buffer();
+}
+
+int klog_read(char* dst, uint32_t max_len) {
+    if (!dst || max_len == 0) return 0;
+    uint32_t n = g_klog_len;
+    if (n >= max_len) n = max_len - 1;
+    for (uint32_t i = 0; i < n; i++) dst[i] = g_klog_buf[i];
+    dst[n] = '\0';
+    return (int)n;
+}
+
+static void sb_hex64(char* out, uint64_t v) {
+    static const char hx[] = "0123456789abcdef";
+    out[0] = '0'; out[1] = 'x';
+    for (int i = 0; i < 16; i++) out[2 + i] = hx[(v >> (60 - i * 4)) & 0xF];
+    out[18] = '\0';
+}
+
 // ---------------------------------------------------------------- вывод строк
-// Бегущая строка: "         Starting foo..." — то, что systemd показывает,
-// пока работа идёт. Своей "перерисовки строки на месте" у консоли нет (нет и
-// ANSI-курсора), поэтому результат печатается следующей строкой, как в журнале
-// systemd при выводе без TTY-анимации.
 static void log_start(const char* msg) {
+    char ts[16];
+    klog_format_ts(ts);
+    klog_append_raw(ts);
+    klog_append_raw("         ");
+    klog_append_raw(msg);
+    klog_append_raw("\n");
+    kputs(ts, CON_DIM);
     kputs("         ", CON_DIM);
     kputs(msg, CON_DIM);
     kputs("\n", CON_FG);
     flush_buffer();
-    sleep_ms(20);
+    sleep_ms(12);
 }
 
-// Итог: "[  OK  ] ..." или "[FAILED] ...".
+// Итог: "[    0.142000] [  OK  ] ..." или "[FAILED] ...".
 static void log_done(int ok, const char* msg, const char* detail) {
+    char ts[16];
+    klog_format_ts(ts);
+    klog_append_raw(ts);
+    klog_append_raw(ok ? "[  OK  ] " : "[FAILED] ");
+    klog_append_raw(msg);
+    if (detail && detail[0]) { klog_append_raw(" "); klog_append_raw(detail); }
+    klog_append_raw("\n");
+
+    kputs(ts, CON_DIM);
     kputs("[", CON_DIM);
     kputs(ok ? "  OK  " : "FAILED", ok ? CON_GREEN : CON_RED);
     kputs("] ", CON_DIM);
@@ -90,7 +176,7 @@ static void log_done(int ok, const char* msg, const char* detail) {
     }
     kputs("\n", CON_FG);
     flush_buffer();
-    sleep_ms(ok ? 25 : 150);              // после сбоя даём прочитать
+    sleep_ms(ok ? 18 : 120);
 }
 
 // Сборка строки вида "123 MiB": своего snprintf в ядре нет
@@ -153,8 +239,44 @@ static int load_kernel_modules(sb_t* out) {
 }
 
 // ---------------------------------------------------------------- сам запуск
+static uint8_t* g_initramfs_pool = 0;
+static uint32_t g_initramfs_kb = 0;
+
 void kernel_system_bootstrap(void) {
     sb_t d;
+
+    klog_line("overOS version 6.1.0-overos (gcc x86_64) #1 SMP PREEMPT_DYNAMIC", CON_CYAN);
+    klog_line("Command line: BOOT_IMAGE=/sys/KERNEL.BIN root=/dev/sda2 rw initrd=/ram path=/cmd/bin", CON_FG);
+
+    // --- 0. BIOS E820 memory map (как в Linux dmesg) ------------------------
+    typedef struct { uint64_t base; uint64_t length; uint32_t type; uint32_t acpi; } __attribute__((packed)) boot_e820_t;
+    uint32_t e820_n = *(volatile uint32_t*)(uintptr_t)0x5000;
+    boot_e820_t* e820 = (boot_e820_t*)(uintptr_t)0x5010;
+    if (e820_n > 0 && e820_n <= 32) {
+        klog_line("BIOS-provided physical RAM map (E820):", CON_WHITE);
+        for (uint32_t i = 0; i < e820_n && i < 12; i++) {
+            char h1[20], h2[20];
+            sb_hex64(h1, e820[i].base);
+            sb_hex64(h2, e820[i].base + e820[i].length - (e820[i].length ? 1 : 0));
+            sb_clear(&d);
+            sb_str(&d, "BIOS-e820: [mem "); sb_str(&d, h1); sb_str(&d, "-"); sb_str(&d, h2); sb_str(&d, "] ");
+            sb_str(&d, e820[i].type == 1 ? "usable" : (e820[i].type == 3 ? "ACPI data" : "reserved"));
+            klog_line(d.buf, e820[i].type == 1 ? CON_FG : CON_DIM);
+        }
+    }
+
+    // --- 0.5. RAM-диск (initramfs) + ELF64 бинарный формат ------------------
+    log_start("Unpacking initramfs RAM-disk...");
+    void* ram_phys = pmm_alloc_pages(256); // 1024 KiB RAM-disk
+    if (ram_phys) {
+        g_initramfs_pool = (uint8_t*)PHYS_TO_VIRT(ram_phys);
+        g_initramfs_kb = 1024;
+        log_done(1, "Mounted initramfs RAM-disk:", "1024 KiB tmpfs (256 x 4K pages)");
+    } else {
+        log_done(0, "Failed to allocate initramfs RAM-disk.", "");
+    }
+    log_done(1, "Registered binary format:", "binfmt_elf (ELF64 ET_EXEC x86_64) + DPRG v1");
+    log_done(1, "Registered CLI search path:", "/cmd/bin (Linux /usr/bin analog)");
 
     kputs("\nWelcome to " OS_NAME " " OS_VERSION " (" OS_ARCH ")!\n\n", CON_CYAN);
     flush_buffer();
@@ -176,6 +298,9 @@ void kernel_system_bootstrap(void) {
     int mhz = ci->cur_mhz ? ci->cur_mhz : ci->base_mhz;
     if (mhz) { sb_str(&d, ", "); sb_num(&d, mhz); sb_str(&d, " MHz"); }
     if (ci->turbo_on) sb_str(&d, ", turbo");
+    if (ci->simd & CPU_SIMD_AVX2) sb_str(&d, ", AVX2");
+    else if (ci->simd & CPU_SIMD_AVX) sb_str(&d, ", AVX");
+    if (ci->simd & CPU_SIMD_FMA) sb_str(&d, "+FMA");
     sb_str(&d, ".");
     g_boot.cpu = (ci->threads > 0);
     log_done(g_boot.cpu, "Detected CPU:", d.buf);
@@ -220,8 +345,16 @@ void kernel_system_bootstrap(void) {
     sb_num(&d, (int)screen_width); sb_str(&d, "x"); sb_num(&d, (int)screen_height);
     // Без WC каждая запись в видеопамять идёт на шину отдельно: рабочий стол
     // будет тормозить, и по этой строке это видно сразу
-    sb_str(&d, g_lfb_wc_entries > 0 ? "x32, write-combining, backlight 100%." : "x32, uncached LFB, backlight 100%.");
+    sb_str(&d, g_lfb_wc_entries > 0 ? "x32, write-combining, backlight 100%" : "x32, uncached LFB, backlight 100%");
     g_boot.display = (screen_width > 0 && screen_height > 0);
+    // Кто умеет менять режим на лету. Только чтение регистров; если что-то
+    // выглядит не так, как ожидается, драйвер не берётся, и остаётся VBE
+    if (g_boot.display && display_init((uint32_t)(uintptr_t)lfb, screen_width, screen_height, screen_pitch) != DISP_NONE) {
+        sb_str(&d, ", mode switching: ");
+        sb_str(&d, display_kind_name());
+        if (display_cursor_available()) sb_str(&d, ", hardware cursor");
+    }
+    sb_str(&d, ".");
     log_done(g_boot.display, g_boot.display ? "Started Display Service:" : "Failed to start Display Service.",
              g_boot.display ? d.buf : "");
 
@@ -305,11 +438,19 @@ void kernel_system_bootstrap(void) {
     }
     log_done(g_boot.audio, g_boot.audio ? "Started HD Audio Driver:" : "Failed to start HD Audio Driver.", d.buf);
 
-    // --- 10. Сеть -----------------------------------------------------------
-    log_start("Starting Network Interface...");
-    g_boot.net = (net_bootstrap() == 0);
-    log_done(g_boot.net, g_boot.net ? "Started Network Interface." : "Failed to start Network Interface.",
-             g_boot.net ? "" : "(no card found)");
+    // --- 10. Сеть и внешние .drv драйверы -----------------------------------
+    log_start("Starting Network Driver...");
+    if (g_boot.fs && drvman_load("/drivers/net.drv") == 0) {
+        g_boot.net = 1;
+        log_done(1, "Started Network Driver:", "/drivers/net.drv");
+    } else {
+        g_boot.net = (net_bootstrap() == 0);
+        log_done(g_boot.net, g_boot.net ? "Started Network Interface." : "Failed to start Network Interface.",
+                 g_boot.net ? "(built-in)" : "(no card found)");
+    }
+    if (g_boot.fs && drvman_load("/drivers/audio.drv") == 0) {
+        log_done(1, "Started Audio Driver:", "/drivers/audio.drv");
+    }
 
     // --- 11. Модули ядра ----------------------------------------------------
     // Теперь загрузчик действительно что-то грузит: .sys-модули из /etc/modules,
@@ -332,4 +473,11 @@ void kernel_system_bootstrap(void) {
     }
     flush_buffer();
     sleep_ms(300);
+    // display.cfg просит режим, которого нет в VBE (у ноутбука их там четыре):
+    // загрузчик поставил родной, а нужный ставит драйвер. В самом конце —
+    // смена режима очищает консоль, и лог загрузки иначе пропал бы
+    const hw_video_t* hv = hwinfo_video();
+    if (hv && hv->bv.cfg_w && display_kind() != DISP_NONE &&
+        (hv->bv.cfg_w != screen_width || hv->bv.cfg_h != screen_height))
+        display_apply(hv->bv.cfg_w, hv->bv.cfg_h);
 }

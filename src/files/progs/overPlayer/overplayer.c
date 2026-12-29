@@ -40,7 +40,7 @@ static const uint16_t icon_sound_player[16] = {
 #define VID_AREA_W 760                     // размер картинки по умолчанию
 #define VID_AREA_H 430
 
-static char       s_filepath[128] = "/speech.wav";
+static char       s_filepath[512] = "/speech.wav";
 static av_info_t  s_info;
 static int        s_err = 0;
 static int        s_disp_w = 0, s_disp_h = 0;    // размер картинки на экране
@@ -159,7 +159,7 @@ static void layout(int* win_w, int* win_h, int* video_y, int* ctl_y) {
 int main(void) {
     // Декодеры и тулкит — разделяемые библиотеки, а не часть программы
     if (av_bind() < 0 || libui_bind() < 0) ov_exit(1);
-    char arg[128];
+    char arg[512];
     if (ov_get_arg(arg, sizeof(arg)) > 0 && arg[0]) ov_strlcpy(s_filepath, arg, sizeof(s_filepath));
     open_file(s_filepath);
 

@@ -15,6 +15,7 @@
 // на чужом ноутбуке из-за одного регистра.
 
 #include "cpu.h"
+#define FPU_AREA_SIZE_CPU 1024     // = FPU_AREA_SIZE в sched.h
 #include "bsod.h"
 
 extern uint64_t g_tsc_per_ms;
@@ -40,6 +41,7 @@ extern void sleep_ms(uint32_t ms);
 
 static cpu_info_t s_cpu;
 static int        s_ready = 0;
+static int        s_tsc_mhz = 0;     // частота TSC (по калибровке ядра)
 
 static inline void cpuid_raw(uint32_t leaf, uint32_t sub,
                              uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
@@ -67,6 +69,9 @@ static int msr_try_write(uint32_t msr, uint64_t val) {
     g_msr_probe = 0;
     return ok;
 }
+
+int cpu_msr_read(uint32_t msr, uint64_t* out) { return msr_try_read(msr, out); }
+int cpu_msr_write(uint32_t msr, uint64_t val) { return msr_try_write(msr, val); }
 
 // ---- Определение процессора ------------------------------------------------
 static void read_identity(void) {
@@ -106,9 +111,30 @@ static void read_identity(void) {
     s_cpu.threads  = (int)((b >> 16) & 0xFF);     // логических на пакет
     if (s_cpu.threads < 1) s_cpu.threads = 1;
 
-    // Физические ядра: у Intel — лист 4, у AMD — 0x8000001E/0x80000008
+    // Физические ядра: у Intel — лист 0xB (настоящая топология), иначе лист 4,
+    // у AMD — 0x8000001E. Лист 1 и лист 4 дают не число ядер, а сколько
+    // номеров APIC под них отведено: i5-4210U (2 ядра, 4 потока) по ним
+    // выходил «8 ядер / 16 потоков».
     s_cpu.cores = s_cpu.threads;
-    if (s_cpu.is_intel && max_leaf >= 4) {
+    int topo = 0;
+    if (s_cpu.is_intel && max_leaf >= 0xB) {
+        int smt = 0, pkg = 0;
+        for (uint32_t sub = 0; sub < 4; sub++) {
+            cpuid_raw(0xB, sub, &a, &b, &c, &d);
+            int type = (int)((c >> 8) & 0xFF), n = (int)(b & 0xFFFF);
+            if (!type || !n) break;
+            if (type == 1) smt = n;           // потоков на ядро
+            if (type == 2) pkg = n;           // потоков на пакет
+        }
+        if (smt > 0 && pkg >= smt) {
+            s_cpu.threads = pkg;
+            s_cpu.cores = pkg / smt;
+            topo = 1;
+        }
+    }
+    if (topo) {
+        // готово
+    } else if (s_cpu.is_intel && max_leaf >= 4) {
         cpuid_raw(4, 0, &a, &b, &c, &d);
         int n = (int)((a >> 26) & 0x3F) + 1;
         if (n > 0) s_cpu.cores = n;
@@ -131,6 +157,11 @@ static void read_identity(void) {
         s_cpu.has_turbo_bit = a & 1;          // Turbo Boost / Core Performance Boost
         s_cpu.has_hwp       = (a >> 7) & 1;   // Hardware P-States
         s_cpu.has_aperf     = c & 1;          // счётчики APERF/MPERF
+    }
+    cpuid_raw(0x80000000, 0, &a, &b, &c, &d);
+    if (a >= 0x80000007) {
+        cpuid_raw(0x80000007, 0, &a, &b, &c, &d);
+        s_cpu.has_inv_tsc = (d >> 8) & 1;
     }
     if (s_cpu.is_amd) {
         cpuid_raw(0x80000007, 0, &a, &b, &c, &d);
@@ -188,6 +219,17 @@ static void read_ratios(void) {
                 break;
             }
         }
+    }
+    // Номинал сверяем с TSC: при инвариантном TSC он и есть номинальная частота
+    // (на ней же считает MPERF). На ASUS X751LN (i5-4210U, 1,7 ГГц) прошивка
+    // включает cTDP-up, и PLATFORM_INFO отдаёт его множитель 24 — база
+    // выходила 2,4 ГГц, и «измеренная» частота врала на 40 %.
+    s_tsc_mhz = (int)(g_tsc_per_ms / 1000);
+    if (s_cpu.has_inv_tsc && s_tsc_mhz > 300) {
+        int nominal = (s_tsc_mhz + BCLK_MHZ / 2) / BCLK_MHZ * BCLK_MHZ;
+        int diff = s_cpu.base_mhz - nominal;
+        if (diff < 0) diff = -diff;
+        if (s_cpu.base_mhz == 0 || diff * 20 > nominal) s_cpu.base_mhz = nominal;
     }
     if (s_cpu.max_mhz < s_cpu.base_mhz) s_cpu.max_mhz = s_cpu.base_mhz;
 }
@@ -271,13 +313,57 @@ int cpu_current_mhz(void) {
     // Окно меньше миллисекунды шумит -- такой замер отбрасываем
     if (dm < 100000) return s_cpu.cur_mhz ? s_cpu.cur_mhz : s_cpu.base_mhz;
 
-    uint64_t mhz = ((uint64_t)s_cpu.base_mhz * da) / dm;
+    // MPERF идёт на частоте TSC, её и берём точной (база округлена до 100 МГц)
+    uint64_t ref = (s_cpu.has_inv_tsc && s_tsc_mhz > 300) ? (uint64_t)s_tsc_mhz : (uint64_t)s_cpu.base_mhz;
+    uint64_t mhz = (ref * da) / dm;
     if (mhz > 0 && mhz < 20000) s_cpu.cur_mhz = (int)mhz;
     return s_cpu.cur_mhz;
 }
 
+// ---- AVX: XSAVE и XCR0 -------------------------------------------------------
+// Ядро ставило OSFXSR, но не OSXSAVE, поэтому CPUID.1:ECX.OSXSAVE был 0, и
+// любая программа (FFmpeg тоже) честно считала, что AVX нет. Чтобы его
+// включить, ОС должна сохранять ymm при переключении задач: switch.asm
+// переходит на XSAVE/XRSTOR, как только g_xsave_mask не 0. Включаем только
+// x87|SSE|AVX (832 байта) — область задачи 1024 байта; AVX-512 и прочее не
+// трогаем, программы увидят по XGETBV, что их нет.
+uint32_t g_xsave_mask = 0;
+
+static void cpu_enable_avx(void) {
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    int fma = (c >> 12) & 1;
+    if (!((c >> 26) & 1) || !((c >> 28) & 1)) return;      // нет XSAVE или нет AVX
+    uint32_t maxleaf;
+    __asm__ volatile("cpuid" : "=a"(maxleaf), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    if (maxleaf < 0xD) return;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0xD), "c"(0));
+    if ((a & 7) != 7) return;                              // XSAVE не умеет AVX
+    uint64_t cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= 1ULL << 18;                                     // OSXSAVE
+    __asm__ volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
+    __asm__ volatile("xsetbv" :: "c"(0), "a"(7), "d"(0) : "memory");
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0xD), "c"(0));
+    if (b > FPU_AREA_SIZE_CPU) {                           // не влезет в task_t — назад
+        __asm__ volatile("xsetbv" :: "c"(0), "a"(3), "d"(0) : "memory");
+        return;
+    }
+    g_xsave_mask = 7;
+    s_cpu.simd = CPU_SIMD_AVX | (fma ? CPU_SIMD_FMA : 0);
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    if (maxleaf >= 7 && ((b >> 5) & 1)) s_cpu.simd |= CPU_SIMD_AVX2;
+}
+
+// То же на рабочем ядре (smp.c, ap_main): XCR0 у каждого ядра свой, CR4 с
+// OSXSAVE ему уже скопировал трамплин
+void cpu_enable_avx_ap(void) {
+    if (g_xsave_mask) __asm__ volatile("xsetbv" :: "c"(0), "a"(g_xsave_mask), "d"(0) : "memory");
+}
+
 void cpu_init(void) {
     if (s_ready) return;
+    cpu_enable_avx();
     read_identity();
     read_ratios();
     cpu_unleash();

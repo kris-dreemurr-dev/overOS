@@ -20,6 +20,8 @@ DIRBUF          equ 0x5000          ; сектор каталога      (0x5000
 FATBUF          equ 0x5200          ; сектор таблицы FAT    stage 2 кончается на 0x4FFF,
 BPB_BUF         equ 0x5400          ; первый сектор раздела  VBE-буферы 0x7000/0x8000
 MBR_BUF         equ 0x5600          ; сектор 0 диска (MBR)   заполняются уже после загрузки)
+CFG_BUF         equ 0x6800          ; /sys/display.cfg (до 255 байт + 0) для меню VBE
+CFG_MAX         equ 255
 BPB_BPS         equ BPB_BUF + 0x0B  ; байт на сектор (word)
 BPB_SPC         equ BPB_BUF + 0x0D  ; секторов на кластер (byte)
 BPB_RSVD        equ BPB_BUF + 0x0E  ; зарезервированных секторов (word)
@@ -152,6 +154,31 @@ fat_fatal:
 .halt:
     hlt
     jmp .halt
+
+; fat_load_config: первый сектор /sys/display.cfg -> CFG_BUF строкой с нулём.
+;   Файла нет (или он пуст) — CFG_BUF[0] = 0, ошибкой это не считается:
+;   тогда меню выбирает режим само. Зовётся после fat_load_kernel (BPB уже разобран).
+fat_load_config:
+    mov byte [CFG_BUF], 0
+    mov si, cfg_path
+    call walk_path
+    jc .none
+    test edx, edx
+    jz .none
+    cmp eax, 2                      ; пустой файл может не иметь кластера
+    jb .none
+    push edx
+    call cluster_to_lba
+    mov bx, CFG_BUF
+    call read_sector
+    pop edx
+    cmp edx, CFG_MAX
+    jbe .term
+    mov edx, CFG_MAX
+.term:
+    mov byte [CFG_BUF + edx], 0
+.none:
+    ret
 
 ; walk_path: разбор пути вида "/sys/kernel.bin"
 ;   in : DS:SI -> путь (строка с нулём в конце)
@@ -407,6 +434,7 @@ hi_dest:         dd 0               ; следующий свободный ад
 name83:          times 11 db ' '
 
 kernel_path:     db "/sys/kernel.bin", 0   ; <- путь к ядру (регистр не важен)
+cfg_path:        db "/sys/display.cfg", 0  ; разрешение экрана, которое выбрали в overSettings
 
 msg_fat_load:    db "[ fat ] Loading /sys/kernel.bin ...", 0
 msg_fat_nopart:  db 13, 10, "[ fat ] ERROR: no FAT32 partition in MBR", 0

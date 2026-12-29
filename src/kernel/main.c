@@ -355,6 +355,11 @@ int shell_kernel_builtin(const char* cmd_in) {
             usb_hid_counts(&nk, &nm);
             kputs("USB-клавиатур: ", 0xAAAAAA); itoa(nk, b); kputs(b, 0xFFFFFF);
             kputs(", USB-мышей: ", 0xAAAAAA); itoa(nm, b); kputs(b, 0xFFFFFF);
+            extern int hid_mice_with_wheel(void);
+            if (nm) { kputs(" (с колесом: ", 0xAAAAAA); itoa(hid_mice_with_wheel(), b); kputs(b, 0xFFFFFF); kputs(")", 0xAAAAAA); }
+            extern int g_wheel_in, g_wheel_out;
+            kputs("\nКолесо: пришло щелчков ", 0xAAAAAA); itoa(g_wheel_in, b); kputs(b, 0xFFFFFF);
+            kputs(", отдано программам ", 0xAAAAAA); itoa(g_wheel_out, b); kputs(b, 0xFFFFFF);
             kputs("\n", 0xFFFFFF);
         }
         // Диски из реестра и куда они подключены
@@ -379,6 +384,20 @@ int shell_kernel_builtin(const char* cmd_in) {
         }
     } else if (strcmp(cmd, "lspci") == 0 || strcmp(cmd, "pci") == 0) {
         cmd_lspci();
+    } else if (strcmp(cmd, "hwcursor off") == 0 || strcmp(cmd, "hwcursor on") == 0 || strcmp(cmd, "hwcursor") == 0) {
+        // Аварийный выключатель аппаратного курсора: если на этой видеокарте
+        // его не видно, рабочий стол вернётся к программному за четверть секунды
+        extern void display_cursor_enable(int on);
+        extern int display_cursor_enabled(void);
+        extern int display_cursor_available(void);
+        if (cmd[8] == ' ') display_cursor_enable(cmd[10] == 'n');
+        kputs(display_cursor_enabled() ? "Аппаратный курсор разрешён" : "Аппаратный курсор выключен", 0xFFFF55);
+        kputs(display_cursor_available() ? " (используется)\n" : " (сейчас программный)\n", 0xAAAAAA);
+    } else if (strcmp(cmd, "gpu") == 0 || strncmp(cmd, "gpu ", 4) == 0) {
+        // Движок BLT встроенной графики Intel: пишет в регистры GPU — только root
+        extern void igpu_command(const char* args);
+        if (cred_uid() != UID_ROOT) kputs("gpu: нужны права root (sudo gpu ...)\n", 0xFF5555);
+        else igpu_command(cmd + 3);
     } else if (strcmp(cmd, "usb-debug") == 0) {
         static int on = 0;
         on = !on;

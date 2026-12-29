@@ -14,8 +14,7 @@ size_t strlen(const char* s);
 
 
 void sys_print(const char* str) {
-    if (!str) return;
-    ov_write(1, str, (uint32_t)strlen(str));
+    (void)str;
 }
 
 void* stderr = (void*)2;

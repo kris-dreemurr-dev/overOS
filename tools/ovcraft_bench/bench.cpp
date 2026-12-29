@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     float yaw = getenv("YAW") ? atof(getenv("YAW")) : 0.84f, pitch = getenv("PITCH") ? atof(getenv("PITCH")) : 0.0f;
     ov::Vec3 eye(12.7f, 47.62f, 5.3f);
     if (getenv("EYE")) sscanf(getenv("EYE"), "%f,%f,%f", &eye.x, &eye.y, &eye.z);
+    else eye.y = (float)gen::surface_height(12, 5) + 2.62f;   // над землёй, какой бы высоты ни был мир
     ov::Vec3 fwd(ov::sin(yaw) * ov::cos(pitch), ov::sin(pitch), -ov::cos(yaw) * ov::cos(pitch));
     ov::Camera cam;
     cam.proj = ov::Mat4::perspective(ov::radians(70.0f), (float)W / H, 0.08f, 400.0f);
@@ -70,6 +71,10 @@ int main(int argc, char** argv) {
             Chunk& c = ch[z * D + x];
             ov::Mat4 m = ov::Mat4::translate(ov::Vec3(c.cx * 16.0f, 0, c.cz * 16.0f));
             for (int i = 0; i < cfg::SECTIONS; i++) {
+                if (r.staticGpu() && !getenv("NOSTATIC")) {   // сетки в памяти GPU, как World::draw
+                    if (c.sec[i].mesh.nf) r.drawStatic(c.sec[i].dir, 6, m, (uint64_t)(uintptr_t)&c.sec[i], c.sec[i].gen);
+                    continue;
+                }
                 float x0 = c.cx * 16.0f, z0 = c.cz * 16.0f, y0 = i * 16.0f;
                 const bool vis[6] = { eye.x > x0, eye.x < x0 + 16, eye.y > y0, eye.y < y0 + 16, eye.z > z0, eye.z < z0 + 16 };
                 for (int d = 0; d < 6; d++) if (vis[d] && c.sec[i].dir[d].nf) r.draw(&c.sec[i].dir[d], m);
@@ -78,7 +83,8 @@ int main(int argc, char** argv) {
         r.end();
         st = r.stats(); geo += st.ms_geometry; ras += st.ms_raster;
     }
-    printf("%dx%d: tris %d of %d, geometry %.2f ms, raster %.2f ms (1 thread)\n", W, H, st.drawn, st.submitted, geo / N, ras / N);
+    printf("%dx%d: tris %d of %d, geometry %.2f ms, raster %.2f ms (1 thread), vs: %d tris, %d cmds, %.0f MB\n", W, H, st.drawn, st.submitted, geo / N, ras / N,
+           st.vs_tris, st.vs_cmds, st.vs_mb);
     FILE* f = fopen(argc > 3 ? argv[3] : "/dev/null", "wb");
     if (f) { fprintf(f, "P6 %d %d 255\n", W, H); for (int i = 0; i < W * H; i++) { unsigned char p[3] = { (unsigned char)(fb[i] >> 16), (unsigned char)(fb[i] >> 8), (unsigned char)fb[i] }; fwrite(p, 1, 3, f); } fclose(f); }
 }

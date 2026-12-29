@@ -341,10 +341,14 @@ int taskbar_is_inside_popup(int mx, int my) {
 static int is_prg(const char* fn) {
     int len = 0;
     while (fn[len]) len++;
-    return len > 4 && fn[len - 4] == '.' &&
-           (fn[len - 3] == 'p' || fn[len - 3] == 'P') &&
-           (fn[len - 2] == 'r' || fn[len - 2] == 'R') &&
-           (fn[len - 1] == 'g' || fn[len - 1] == 'G');
+    if (len <= 4 || fn[len - 4] != '.') return 0;
+    int p = (fn[len - 3] == 'p' || fn[len - 3] == 'P') &&
+            (fn[len - 2] == 'r' || fn[len - 2] == 'R') &&
+            (fn[len - 1] == 'g' || fn[len - 1] == 'G');
+    int e = (fn[len - 3] == 'e' || fn[len - 3] == 'E') &&
+            (fn[len - 2] == 'l' || fn[len - 2] == 'L') &&
+            (fn[len - 1] == 'f' || fn[len - 1] == 'F');
+    return p || e;
 }
 
 // Пункт меню: имя -- из ресурсов программы (NAME), как Name= в .desktop
@@ -706,7 +710,9 @@ void taskbar_render(int mouse_x, int mouse_y, const rtc_time_t* t) {
 
     // 2. Док: значки закреплённых и запущенных программ
     dock_build();
-    int dock_limit = (int)g_screen_w - 280 - (g_caps_on ? 28 : 0);
+    extern char g_comp_stats[200];
+    const int stats_w = g_comp_stats[0] ? gfx_text_width(g_comp_stats) + 16 : 0;
+    int dock_limit = (int)g_screen_w - 280 - (g_caps_on ? 28 : 0) - stats_w;
     int tip_i = -1, tip_x = 0;
     for (int i = 0; i < s_dock_count; i++) {
         int x = DOCK_X + i * DOCK_ITEM_W;
@@ -756,6 +762,10 @@ void taskbar_render(int mouse_x, int mouse_y, const rtc_time_t* t) {
 
     // 3. Системный трей
     int tray_x = g_screen_w - 270;
+
+    // Счётчик кадров композитора (Ctrl+Alt+F11) — слева от трея
+    if (stats_w)
+        gfx_draw_string(tray_x - (g_caps_on ? 30 : 0) - stats_w, bar_y + (TASKBAR_HEIGHT - 16) / 2, g_comp_stats, COLOR_TEXT_MUTED);
 
     // Индикатор Caps Lock: появляется слева от трея только когда он включён
     if (g_caps_on)

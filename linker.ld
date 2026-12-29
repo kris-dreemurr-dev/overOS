@@ -6,10 +6,10 @@ SECTIONS
     /* 1. Загрузочный стаб на физическом и виртуальном адресе 1 МБ */
     . = 0x100000;
     .startup : {
-        build/entry_kernel.o(.text)
-        build/entry_kernel.o(.rodata)
-        build/entry_kernel.o(.data)
-        build/entry_kernel.o(.bss)
+        *entry_kernel.o(.text)
+        *entry_kernel.o(.rodata)
+        *entry_kernel.o(.data)
+        *entry_kernel.o(.bss)
     }
 
     /* Выравниваем границу перед ядром */

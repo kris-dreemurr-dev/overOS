@@ -1,3 +1,4 @@
+#include "display.h"
 #include "mouse.h"
 #include <stdint.h>
 
@@ -53,7 +54,8 @@ static int scale_delta(int d, int* frac, int mul) {
 static uint8_t g_packet[4];
 static uint8_t g_cycle = 0;
 static uint8_t g_packet_len = 3;   // 4 — мышь с колесом (IntelliMouse, ID 3)
-static int     g_accum_wheel = 0;  // щелчки колеса с последнего чтения (+ вниз, - вверх)
+static int     g_accum_wheel = 0;
+int g_wheel_in = 0, g_wheel_out = 0;   // щелчков колеса пришло / отдано программам (lsusb)  // щелчки колеса с последнего чтения (+ вниз, - вверх)
 
 static inline uint64_t mouse_irq_save(void) {
     uint64_t flags;
@@ -161,6 +163,7 @@ void mouse_feed_byte(uint8_t byte) {
 
         if (g_packet_len == 4) {
             int dz = (int8_t)(g_packet[3] << 4) >> 4;   // младшие 4 бита — знаковый щелчок колеса
+            g_wheel_in += dz > 0 ? dz : -dz;
             uint64_t wf = mouse_irq_save();
             g_accum_wheel += dz;
             if (g_accum_wheel > 1000) g_accum_wheel = 1000;
@@ -177,6 +180,7 @@ void mouse_feed_byte(uint8_t byte) {
 // или от USB-мыши (drivers/usb/hid.c). wheel — щелчки колеса (+ вниз)
 void mouse_feed_report(int dx, int dy, int wheel, uint8_t buttons) {
     if (wheel) {
+        g_wheel_in += wheel > 0 ? wheel : -wheel;
         uint64_t wf = mouse_irq_save();
         g_accum_wheel += wheel;
         if (g_accum_wheel > 1000) g_accum_wheel = 1000;
@@ -218,7 +222,17 @@ void mouse_feed_report(int dx, int dy, int wheel, uint8_t buttons) {
         if (g_mouse_x > max_w) g_mouse_x = max_w;
         if (g_mouse_y < 0) g_mouse_y = 0;
         if (g_mouse_y > max_h) g_mouse_y = max_h;
+        display_cursor_moved(g_mouse_x, g_mouse_y);    // аппаратный курсор едет сразу, без кадра
     }
+}
+
+// Экран сменил размер (display_apply): курсор не должен остаться за краем
+void mouse_clamp_to_screen(void) {
+    int max_w = screen_width ? (int)screen_width - 2 : 1022;
+    int max_h = screen_height ? (int)screen_height - 2 : 766;
+    if (g_mouse_x > max_w) g_mouse_x = max_w;
+    if (g_mouse_y > max_h) g_mouse_y = max_h;
+    display_cursor_moved(g_mouse_x, g_mouse_y);
 }
 
 void update_mouse_state(void) {
@@ -250,6 +264,7 @@ int get_mouse_wheel_delta(void) {
     uint64_t fl = mouse_irq_save();
     int dz = g_accum_wheel;
     g_accum_wheel = 0;
+    g_wheel_out += dz > 0 ? dz : -dz;
     mouse_irq_restore(fl);
     return dz;
 }

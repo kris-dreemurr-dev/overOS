@@ -132,6 +132,7 @@ typedef struct {
 #define WP_MOUSE_UP   2
 #define WP_MOUSE_MOVE 3      // движение над окном или с зажатой кнопкой (drag)
 #define WP_MOUSE_LEAVE 4     // курсор ушёл с окна
+#define WP_MOUSE_BTN  5      // нажата или отпущена правая/средняя кнопка; buttons — все кнопки сейчас
 
 typedef struct {
     uint32_t type;           // WP_EV_MOUSE
@@ -188,7 +189,9 @@ typedef struct {
 
 // Единственный экземпляр программы (как activation в XDG): вместо второго окна
 // плеера файловый менеджер просит композитор передать путь уже работающему.
-#define WP_OPEN_PATH 160
+// Сообщение IPC — не больше 256 байт, отсюда предел; путь длиннее не передаётся
+// (ui_hand_over отвечает «не нашёл», и программа запускается с аргументом)
+#define WP_OPEN_PATH 224
 
 typedef struct {
     uint32_t type;           // WP_OPEN
@@ -206,6 +209,7 @@ typedef struct {
     int32_t  win;
     char     path[WP_OPEN_PATH];
 } wp_openfile_t;
+typedef char wp_open_size_check[(sizeof(wp_open_t) <= 256 && sizeof(wp_openfile_t) <= 256) ? 1 : -1];
 
 typedef struct {
     uint32_t type;           // WP_EV_COMMAND

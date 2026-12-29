@@ -3,7 +3,8 @@
 
 #include <stdint.h>
 
-#define PROG_LOAD_BASE 0x0000004000000000ULL
+#define PROG_LOAD_BASE   0x0000004000000000ULL
+#define INTERP_LOAD_BASE 0x0000440000000000ULL
 
 #define PRG_FLAG_CLI      0x00ULL
 #define PRG_FLAG_DESKTOP  0x01ULL
@@ -20,16 +21,36 @@ typedef struct {
     uint64_t res_offset;     // Каталог ресурсов "DRES" (значок, имя, класс), 0 -- нет. См. tools/elf2prg.py
 } __attribute__((packed)) devos_prg_header_t;
 
-// Разобранный и проверенный образ программы (DPRG или плоский бинарник)
+#define PRG_MAX_ELF_SEGS 12
+
+typedef struct {
+    uint64_t vaddr;
+    uint64_t offset;
+    uint64_t filesz;
+    uint64_t memsz;
+    uint32_t flags;
+} prg_elf_seg_t;
+
+// Разобранный и проверенный образ программы (ELF64, DPRG или плоский бинарник)
 typedef struct {
     uint64_t load_base;
     uint64_t entry;
-    uint64_t payload_offset;   // где в файле начинается код
+    uint64_t payload_offset;   // где в файле начинается код (для DPRG/flat)
     uint64_t payload_bytes;
     uint32_t image_pages;      // код + .bss
     uint32_t stack_pages;
     uint64_t stack_top;
     uint64_t flags;            // PRG_FLAG_*
+    uint8_t  is_elf;           // 1 = нативный ELF64 (ET_EXEC или ET_DYN PIE)
+    uint8_t  elf_seg_count;
+    uint64_t elf_bias;         // смещение загрузки для ET_DYN (PIE)
+    uint64_t elf_dyn_vaddr;    // виртуальный адрес PT_DYNAMIC (0 если нет)
+    uint64_t elf_dyn_size;
+    uint64_t elf_phdr_vaddr;   // виртуальный адрес таблицы PHDR для auxv
+    uint16_t elf_phent;
+    uint16_t elf_phnum;
+    char     elf_interp[64];   // путь к PT_INTERP (/lib64/ld-linux-x86-64.so.2), если динамический ELF
+    prg_elf_seg_t elf_segs[PRG_MAX_ELF_SEGS];
 } prg_image_t;
 
 // Пользовательские адреса образа: выше identity-области ядра (0..4 ГБ в каждом процессе)

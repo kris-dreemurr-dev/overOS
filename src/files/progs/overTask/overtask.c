@@ -1,10 +1,19 @@
 // =============================================================================
 // overTask — диспетчер задач overOS.
 //
-// Показывает таблицу процессов (сисколл 113), их состояние, владельца, память и
-// долю процессора, сверху — общую нагрузку: ЦП, ОЗУ (сисколл 128) и накопитель
-// со скоростью обмена (сисколл 131). Обновляется раз в секунду и умеет снимать
-// выбранный процесс (сисколл 33, как kill(1)).
+// Показывает таблицу процессов (сисколл 113), их состояние, владельца, память,
+// долю процессора и встроенной графики, сверху — общую нагрузку: ЦП, ОЗУ
+// (сисколл 128), накопитель со скоростью обмена (сисколл 131) и видеокарты.
+// Обновляется раз в секунду и умеет снимать выбранный процесс (сисколл 33,
+// как kill(1)).
+//
+// Видеокарты. Встроенной графикой Intel командует драйвер overOS, поэтому её
+// загрузка точная: каждая пачка команд несёт метки времени самого GPU, и ядро
+// начисляет их отправившему процессу (сисколл 148, op 3) — отсюда и колонка
+// «ГП», как в диспетчере Windows; мощность — по счётчику энергии RAPL графики
+// (сисколл 144, OV_HW_POWER). Дискретной NVIDIA драйвера нет и работы ей никто
+// не даёт: её загрузка честно 0 %, показывается только, включена ли она и её
+// температура (карту при этом не будим).
 //
 // Проценты ЦП считаются как в Linux: ядро начисляет каждый тик таймера той
 // задаче, которая была на процессоре, а мы делим прирост этого счётчика на
@@ -46,6 +55,46 @@ static char      s_msg[96];
 static uint64_t  s_msg_until;
 static uint64_t  s_next_refresh;
 static int       s_me;
+
+// Видеокарты
+static ov_gpu_stats_t s_gs, s_gs_prev;
+static int       s_gs_ok;                  // встроенная графика под драйвером overOS
+static int       s_gpu_pct;                // загрузка 3D-движка за интервал, %
+static int       s_gpu_proc_pct[MAX_PROC]; // доля GPU процессов (как ЦП)
+static ov_hw_power_t s_pw, s_pw_prev;
+static int       s_pw_ok;
+static int       s_gpu_mw = -1;            // мощность встроенной графики (RAPL), мВт; -1 — нет счётчика
+
+// Копия структуры без memcpy (libc у программы нет, а присваивание большой
+// структуры GCC превращает в вызов memcpy)
+static void copy_bytes(void* dst, const void* src, unsigned n) {
+    uint8_t* d = (uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    for (unsigned i = 0; i < n; i++) d[i] = s[i];
+}
+
+// Имя по номеру устройства: несколько известных, остальное — по семейству
+static const char* intel_gpu_name(uint16_t dev) {
+    switch (dev) {
+        case 0x0A16: case 0x041E: return "Intel HD Graphics 4400";
+        case 0x0412: case 0x0416: case 0x0D12: return "Intel HD Graphics 4600";
+        case 0x0A06: case 0x0A0E: case 0x0402: case 0x0406: return "Intel HD Graphics";
+        case 0x0A1E: return "Intel HD Graphics 4200";
+        case 0x0A26: return "Intel HD Graphics 5000";
+        case 0x0A2E: return "Intel Iris 5100";
+        case 0x0D22: case 0x0D26: return "Intel Iris Pro 5200";
+        default: return "Intel HD (Haswell)";
+    }
+}
+static const char* nvidia_gpu_name(uint16_t dev) {
+    switch (dev) {
+        case 0x1341: return "NVIDIA GeForce 840M";
+        case 0x1340: return "NVIDIA GeForce 830M";
+        case 0x1346: return "NVIDIA GeForce 930M";
+        case 0x1347: return "NVIDIA GeForce 940M";
+        default: return "NVIDIA";
+    }
+}
 
 static void msg(const char* text) {
     int i = 0;
@@ -124,6 +173,46 @@ static void refresh(void) {
 
     ov_meminfo(&s_mem);
 
+    // Встроенная графика: прирост времени GPU за интервал — общий и по процессам
+    ov_gpu_stats_t g;
+    if (ov_gpu_stats(&g) == 0 && g.present) {
+        if (s_gs_ok && dt) {
+            uint64_t d = g.busy_us > s_gs_prev.busy_us ? g.busy_us - s_gs_prev.busy_us : 0;
+            int pct = (int)(d / 10 / dt);                  // мкс / (мс * 1000) * 100
+            s_gpu_pct = pct > 100 ? 100 : pct;
+        }
+        for (int i = 0; i < s_count; i++) {
+            s_gpu_proc_pct[i] = 0;
+            if (!s_gs_ok || !dt) continue;
+            uint64_t now_us = 0, was_us = 0;
+            for (uint32_t k = 0; k < g.nproc; k++) if (g.proc[k].pid == s_proc[i].pid) now_us = g.proc[k].busy_us;
+            for (uint32_t k = 0; k < s_gs_prev.nproc; k++) if (s_gs_prev.proc[k].pid == s_proc[i].pid) was_us = s_gs_prev.proc[k].busy_us;
+            uint64_t d = now_us > was_us ? now_us - was_us : 0;
+            int pct = (int)(d / 10 / dt);
+            s_gpu_proc_pct[i] = pct > 100 ? 100 : pct;
+        }
+        copy_bytes(&s_gs_prev, &g, sizeof g);
+        copy_bytes(&s_gs, &g, sizeof g);
+        s_gs_ok = 1;
+    } else {
+        s_gs_ok = 0;
+        for (int i = 0; i < s_count; i++) s_gpu_proc_pct[i] = 0;
+    }
+
+    // Мощность встроенной графики (RAPL PP1) и состояние NVIDIA
+    ov_hw_power_t pw;
+    if (ov_hwinfo(OV_HW_POWER, &pw, sizeof pw) >= 0) {
+        if (s_pw_ok && dt && (pw.rapl & 4)) {
+            uint64_t de = (uint32_t)(pw.gpu_raw - s_pw_prev.gpu_raw);     // счётчик идёт по кругу
+            s_gpu_mw = (int)(((de * 1000000ULL) >> pw.energy_unit) / dt);
+        } else if (!(pw.rapl & 4)) {
+            s_gpu_mw = -1;
+        }
+        copy_bytes(&s_pw_prev, &pw, sizeof pw);
+        copy_bytes(&s_pw, &pw, sizeof pw);
+        s_pw_ok = 1;
+    }
+
     ov_diskinfo_t d;
     if (ov_diskinfo(&d) == 0) {
         if (dt) {
@@ -160,7 +249,7 @@ int main(void) {
     if (libui_bind() < 0) ov_exit(1);
     ui_app_id("ovtask");
 
-    ui_win_t* w = ui_open("Диспетчер задач", 640, 460, icon_task, WP_FLAG_RESIZABLE);
+    ui_win_t* w = ui_open("Диспетчер задач", 700, 520, icon_task, WP_FLAG_RESIZABLE);
     if (!w) ov_exit(1);
 
     s_me = ov_getpid();
@@ -170,7 +259,7 @@ int main(void) {
         if (ov_ms() >= s_next_refresh) refresh();
 
         int win_w = ui_width(w), win_h = ui_height(w);
-        int list_y = 136, bottom_h = 54;
+        int list_y = 196, bottom_h = 54;
         int list_h = win_h - list_y - bottom_h;
         if (list_h < ROW_H) list_h = ROW_H;
         int rows = list_h / ROW_H;
@@ -246,6 +335,43 @@ int main(void) {
             append(val, &vp, " КБ/с", (int)sizeof(val));
             ui_label_muted(w, bx + (bw + gap) * 2, by2 + 32, val);
 
+            // --- видеокарты: встроенная (наш драйвер) и дискретная NVIDIA ---
+            int gy = by2 + 60;
+            int gw = (win_w - gap * 3) / 2;
+            if (gw < 120) gw = 120;
+            if (s_gs_ok) {
+                vp = 0; val[0] = '\0';
+                ui_itoa(s_gpu_pct, num); append(val, &vp, num, (int)sizeof(val));
+                append(val, &vp, "%", (int)sizeof(val));
+                if (s_gs.mhz) {
+                    append(val, &vp, " · ", (int)sizeof(val));
+                    ui_itoa((int)s_gs.mhz, num); append(val, &vp, num, (int)sizeof(val));
+                    append(val, &vp, " МГц", (int)sizeof(val));
+                }
+                if (s_gpu_mw >= 0) {
+                    append(val, &vp, " · ", (int)sizeof(val));
+                    ui_itoa(s_gpu_mw / 1000, num); append(val, &vp, num, (int)sizeof(val));
+                    append(val, &vp, ",", (int)sizeof(val));
+                    ui_itoa((s_gpu_mw % 1000) / 100, num); append(val, &vp, num, (int)sizeof(val));
+                    append(val, &vp, " Вт", (int)sizeof(val));
+                }
+                meter(w, bx, gy, gw, intel_gpu_name(s_gs.device), s_gpu_pct, val);
+            } else {
+                meter(w, bx, gy, gw, "Встроенная графика", 0, "нет драйвера");
+            }
+            if (s_pw_ok && s_pw.gpu_vendor == 0x10DE) {
+                vp = 0; val[0] = '\0';
+                append(val, &vp, "0% · не используется", (int)sizeof(val));
+                if (s_pw.gpu_temp_c >= 0) {
+                    append(val, &vp, " · ", (int)sizeof(val));
+                    ui_itoa(s_pw.gpu_temp_c, num); append(val, &vp, num, (int)sizeof(val));
+                    append(val, &vp, " °C", (int)sizeof(val));
+                } else {
+                    append(val, &vp, " · спит", (int)sizeof(val));
+                }
+                meter(w, bx + gw + gap, gy, gw, nvidia_gpu_name(s_pw.gpu_device), 0, val);
+            }
+
             ui_hline(w, 0, list_y - 30, win_w, UI_BORDER);
         }
 
@@ -257,6 +383,7 @@ int main(void) {
         append(row, &p, "ВЛАДЕЛЕЦ", (int)sizeof(row)); pad_to(row, &p, 40, (int)sizeof(row));
         append(row, &p, "СОСТОЯНИЕ", (int)sizeof(row));pad_to(row, &p, 53, (int)sizeof(row));
         append(row, &p, "ЦП", (int)sizeof(row));       pad_to(row, &p, 60, (int)sizeof(row));
+        append(row, &p, "ГП", (int)sizeof(row));       pad_to(row, &p, 67, (int)sizeof(row));
         append(row, &p, "ПАМЯТЬ", (int)sizeof(row));
         ui_text_mono(w, 12, list_y - 22, row, UI_TEXT_MUTED);
         ui_hline(w, 0, list_y - 4, win_w, UI_BORDER);
@@ -281,6 +408,10 @@ int main(void) {
             append(row, &p, num, (int)sizeof(row));
             append(row, &p, "%", (int)sizeof(row));
             pad_to(row, &p, 60, (int)sizeof(row));
+            ui_itoa(s_gpu_proc_pct[idx], num);
+            append(row, &p, num, (int)sizeof(row));
+            append(row, &p, "%", (int)sizeof(row));
+            pad_to(row, &p, 67, (int)sizeof(row));
             ui_itoa((int)pr->mem_kb, num);
             append(row, &p, num, (int)sizeof(row));
             append(row, &p, " КБ", (int)sizeof(row));

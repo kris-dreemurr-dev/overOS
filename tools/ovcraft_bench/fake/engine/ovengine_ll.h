@@ -40,6 +40,12 @@ public:
     void begin(const Camera& c) { r_.begin(c); }
     void draw(const Mesh& m, const Mat4& model) { r_.draw(&m, model); }
     void drawOverlay(const Mesh& m, const Mat4& model) { r_.draw(&m, model, OE_DRAW_OVERLAY); }
+    void drawLit(const Mesh& m, const Mat4& model, float light) { r_.draw(&m, model, 0, light < 0 ? 0 : light); }
+    void drawOverlayLit(const Mesh& m, const Mat4& model, float light) { r_.draw(&m, model, OE_DRAW_OVERLAY, light < 0 ? 0 : light); }
+    void drawStatic(const Mesh* parts, int n, const Mat4& model, uint64_t key, uint32_t gen) { r_.drawStatic(parts, n, model, key, gen); }
+    bool staticGpu() const { return r_.staticGpu(); }
+    void depthArea(int x0, int y0, int x1, int y1) { r_.depthArea(x0, y0, x1, y1); }
+    int setGpu(bool on) { return r_.setGpu(on ? 1 : 0); }
     void end() { r_.end(); }
 #ifdef OE_DEBUG
     void debugPixel(int x, int y) const { r_.debugPixel(x, y); }

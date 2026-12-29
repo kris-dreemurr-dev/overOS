@@ -6,7 +6,9 @@
 // Формат — текст, строка за строкой (# — комментарий):
 //     texture W H              размер развёртки в пикселях
 //     part ИМЯ px py pz        новая часть и точка, вокруг которой она вращается
-//     box x y z  w h d  u v    коробка части: угол, размер, начало развёртки
+//     box x y z  w h d  u v [g] коробка части: угол, размер, начало развёртки;
+//                              g — «раздуть» на g пикселей во все стороны при
+//                              той же развёртке (броня поверх тела, как в Minecraft)
 // Единицы — пиксели модели (16 = блок), y = 0 — ступни, перед смотрит на -Z.
 // Развёртка коробки — как в Minecraft:
 //     [   d   ][ верх w ][ низ w ]
@@ -35,6 +37,7 @@ public:
     struct Pose {
         ov::Vec3 rot[MAX_PARTS];
         ov::Vec3 off[MAX_PARTS];        // пиксели
+        bool hide[MAX_PARTS] = {};      // часть не рисовать (броня: только надетое)
     };
 
     // tex / tex_hurt — номера текстур у движка. false — файла нет или он с ошибкой
@@ -48,12 +51,13 @@ public:
     // Модель целиком: стоит в pos, смотрит по yaw, scale — как в entities.h
     static ov::Mat4 world_matrix(const ov::Vec3& pos, float yaw, float scale);
 
-    void draw(ov::Renderer& r, const ov::Mat4& base, const Pose& p, bool hurt) const;
+    // light >= 0 — яркость модели (свет в её клетке, World::brightness); < 0 — как мир
+    void draw(ov::Renderer& r, const ov::Mat4& base, const Pose& p, bool hurt, float light = -1.0f) const;
 
     const char* error() const { return err_; }
 
 private:
-    bool add_box(const float c[3], const float s[3], int u, int v);
+    bool add_box(const float c[3], const float s[3], int u, int v, float grow);
 
     Part parts_[MAX_PARTS];
     int nparts_ = 0;

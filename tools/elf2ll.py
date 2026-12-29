@@ -35,14 +35,19 @@ def die(msg):
 
 # 1. Размеры сегмента LOAD
 out = subprocess.check_output(["readelf", "-W", "-l", elf_path]).decode()
+# Сегментов может быть два (код R E и данные RW, когда они не делят
+# страницу — так вышло, когда код движка overCraft перерос 68 КБ). Загрузчик
+# прав по сегментам не различает: образ — от 0 до конца последнего сегмента
 file_size = mem_size = None
 for line in out.splitlines():
     if " LOAD " in line:
         p = line.split()
-        if int(p[2], 16) != 0:
+        vaddr = int(p[2], 16)
+        if file_size is None and vaddr != 0:
             die("библиотека должна быть слинкована с базой 0 (в lib.ld: . = 0;)")
-        file_size, mem_size = int(p[4], 16), int(p[5], 16)
-        break
+        end_file, end_mem = vaddr + int(p[4], 16), vaddr + int(p[5], 16)
+        file_size = end_file if file_size is None else max(file_size, end_file)
+        mem_size = end_mem if mem_size is None else max(mem_size, end_mem)
 if file_size is None:
     die("нет LOAD-сегмента")
 

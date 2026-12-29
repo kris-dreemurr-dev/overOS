@@ -38,7 +38,7 @@ static void print_num(const char* label, int v) {
     int i = 0, n = v;
     if (n == 0) b[i++] = '0';
     while (n > 0) { b[i++] = (char)('0' + (n % 10)); n /= 10; }
-    char out[32];
+    char out[128];         // подпись по-русски: два байта на букву
     int p = 0;
     while (label[p]) { out[p] = label[p]; p++; }
     int j = p;
@@ -58,7 +58,50 @@ static int run_rounds(uint64_t pattern) {
     return bad;
 }
 
+// fputest irq — xmm должны пережить прерывания посреди вычислений. Обработчик
+// таймера сам пользуется SSE (отчёты USB-мыши, звук), и пока заглушка не
+// сохраняла xmm, программа без единого сисколла получала мусор в регистрах:
+// так падал overCraft при движении мышью. Двигайте мышь во время теста.
+static int irq_mode(void) {
+    const uint64_t pat = 0x5A5A1234A5A5ABCDULL;
+    uint64_t per_ms = ov_tsc_per_ms();
+    if (!per_ms) per_ms = 2000000;
+    uint64_t end = ov_rdtsc() + per_ms * 5000;
+    int bad = 0;
+    xmm_set(pat);
+    while (ov_rdtsc() < end) {
+        if (xmm_check(pat)) { bad++; xmm_set(pat); }
+    }
+    print_num("fputest irq: испорчено раз: ", bad);
+    ov_print("\n");
+    return bad ? 1 : 0;
+}
+
+// fputest sys — то же через сисколлы: ov_sc не объявляет xmm затираемыми,
+// значит, ядро обязано вернуть их как были
+static int sys_mode(void) {
+    const uint64_t pat = 0x0F1E2D3C4B5A6978ULL;
+    int bad = 0;
+    for (int r = 0; r < 2000; r++) {
+        xmm_set(pat);
+        ov_cpuinfo_t ci;
+        ov_meminfo_t mi;
+        ov_cpuinfo(&ci);
+        ov_meminfo(&mi);
+        (void)ov_ms();
+        if (xmm_check(pat)) bad++;
+    }
+    print_num("fputest sys: испорчено раундов из 2000: ", bad);
+    ov_print("\n");
+    return bad ? 1 : 0;
+}
+
 int main(void) {
+    char arg[16];
+    if (ov_get_arg(arg, sizeof arg) > 0) {
+        if (ov_streq(arg, "irq")) ov_exit(irq_mode());
+        if (ov_streq(arg, "sys")) ov_exit(sys_mode());
+    }
     ov_print("fputest: два процесса крутят свои узоры в xmm0..xmm7\n");
 
     int pid = ov_fork();

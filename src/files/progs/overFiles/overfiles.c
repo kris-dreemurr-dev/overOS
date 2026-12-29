@@ -12,7 +12,7 @@
 #define STATUS_H  24
 #define SIDEBAR_W 150
 #define CELL_W    104
-#define CELL_H    78
+#define CELL_H    100     // значок + до трёх строк подписи
 #define GRID_X    (SIDEBAR_W + 12)
 #define GRID_Y    (HEADER_H + 10)
 // Окно разворачивается (WP_FLAG_RESIZABLE), поэтому сетка значков считается от
@@ -46,7 +46,7 @@ static int         s_count = 0;
 static int         s_folders = 0;
 static int         s_sel = -1;
 static int         s_scroll_row = 0;
-static char        s_cwd[128] = "/";
+static char        s_cwd[512] = "/";
 static char        s_home[64] = "/";
 
 // Подключённые накопители (как «Устройства» в панели мест Dolphin)
@@ -57,7 +57,7 @@ static int         s_nmounts = 0;
 // Создание файла/папки "по месту"
 static int  s_creating = 0;
 static int  s_creating_dir = 0;
-static char s_new_name[64];
+static char s_new_name[256];   // имя до 255 байт, как в ядре
 
 // Доступ запрещён / режим администратора (как в Dolphin)
 static int  s_orig_uid;
@@ -69,6 +69,11 @@ static const char* s_denied_msg = "";
 static int  s_denied_retry = 0;          // после разблокировки зайти в s_denied_path
 static char s_pw[64];
 
+// Запись каталога — 300 байт: присваивание компилятор превратил бы в memcpy
+static void dirent_swap(ov_dirent_t* a, ov_dirent_t* b) {
+    uint8_t* x = (uint8_t*)a; uint8_t* y = (uint8_t*)b;
+    for (unsigned i = 0; i < sizeof(ov_dirent_t); i++) { uint8_t t = x[i]; x[i] = y[i]; y[i] = t; }
+}
 static const char* item_name(int i) { return s_files[i].clean_name[0] ? s_files[i].clean_name : s_files[i].name; }
 
 static void path_join(const char* dir, const char* name, char* out, int max) {
@@ -119,7 +124,7 @@ static int reload(void) {
     int k = 0;
     for (int i = 0; i < n; i++) {
         if (s_files[i].attr & OV_ATTR_DIR) {
-            ov_dirent_t t = s_files[k]; s_files[k] = s_files[i]; s_files[i] = t;
+            dirent_swap(&s_files[k], &s_files[i]);
             k++;
         }
     }
@@ -129,18 +134,21 @@ static int reload(void) {
     for (int i = 0; i < n; i++) {
         const char* nm = s_files[i].name;
         if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
-        s_files[s_count] = s_files[i];
+        if (s_count != i) ov_memcpy(&s_files[s_count], &s_files[i], sizeof(ov_dirent_t));
         if (s_files[s_count].attr & OV_ATTR_DIR) s_folders++;
         s_count++;
     }
     // Имена из FAT приходят с хвостовыми пробелами (формат 8.3) — обрезаем,
     // иначе они видны в подписи под значком и портят собираемый путь
     for (int i = 0; i < s_count; i++) {
+        // У каждого поля своя длина: раньше обе обрезались на 31 байте, и
+        // длинное имя приходило в программу искажённым (и не открывалось)
         char* fields[2] = { s_files[i].name, s_files[i].clean_name };
+        const int caps[2] = { (int)sizeof(s_files[i].name) - 1, (int)sizeof(s_files[i].clean_name) - 1 };
         for (int f = 0; f < 2; f++) {
             char* t = fields[f];
             int len = 0;
-            while (len < 31 && (uint8_t)t[len] >= 0x20) len++;
+            while (len < caps[f] && (uint8_t)t[len] >= 0x20) len++;
             while (len > 0 && t[len - 1] == ' ') len--;
             t[len] = '\0';
         }
@@ -148,7 +156,7 @@ static int reload(void) {
     // Вид файла определяем здесь, а не при отрисовке: для .prg он читает заголовок
     // с диска, и делать это для каждой ячейки в каждом кадре нельзя
     for (int i = 0; i < s_count; i++) {
-        char full[160];
+        char full[512];
         path_join(s_cwd, item_name(i), full, sizeof(full));
         s_kind[i] = (uint8_t)ext_get_kind(full, item_name(i), s_files[i].attr);
     }
@@ -196,7 +204,7 @@ static void launch(const char* app, const char* arg) { launch_as(0, app, arg); }
 
 static void open_item(int i) {
     if (i < 0 || i >= s_count) return;
-    char full[160];
+    char full[512];
     path_join(s_cwd, item_name(i), full, sizeof(full));
     switch (ext_get_action(full, item_name(i), s_files[i].attr)) {
         case FILE_ACT_DIR:      go_to(full); break;
@@ -211,7 +219,7 @@ static void open_item(int i) {
 static void commit_create(void) {
     s_creating = 0;
     if (!s_new_name[0]) return;
-    char full[160];
+    char full[512];
     path_join(s_cwd, s_new_name, full, sizeof(full));
     int r = s_creating_dir ? ov_mkdir(full) : ov_create(full);
     if (r <= 0) show_denied(s_cwd, "Нет прав на создание здесь.", 0);
@@ -341,20 +349,87 @@ static void draw_file(ui_win_t* w, int x, int y, int kind) {
     ui_icon16(w, x + 4, y + 5, icon_kind[kind], col);
 }
 
-// Подпись под значком: не шире ячейки
-static void cell_label(ui_win_t* w, int cx, int y, const char* name, uint32_t color) {
-    char buf[64];
-    int max_chars = (CELL_W - 8) / UI_FONT_W, chars = 0, p = 0;
-    for (const char* s = name; *s && p < (int)sizeof(buf) - 5; ) {
-        int n = 1;
-        while ((((uint8_t)s[n]) & 0xC0) == 0x80) n++;
-        if (chars == max_chars - 1 && s[n]) { buf[p++] = '.'; break; }
-        for (int k = 0; k < n; k++) buf[p++] = s[k];
-        s += n;
-        chars++;
+// Подпись под значком — как в Dolphin: до трёх строк по настоящей ширине
+// текста (шрифт пропорциональный, «8 пикселей на символ» здесь не работает),
+// перенос предпочтительно после '_', ' ', '-' или '.'. Не влезает — первые
+// две строки как есть, а в третьей начало, «...» и конец имени с
+// расширением: "название_..._ос.txt". Имя при этом не искажается — режется
+// только по границам символов UTF-8.
+#define LABEL_LINES 3
+#define LABEL_LINE_H 16
+
+static int label_w(const char* s, int from, int to) {
+    char t[256];
+    int n = to - from;
+    if (n > (int)sizeof(t) - 1) n = (int)sizeof(t) - 1;
+    for (int i = 0; i < n; i++) t[i] = s[from + i];
+    t[n] = '\0';
+    return ui_text_width(t);
+}
+static int utf8_next(const char* s, int i) {
+    i++;
+    while ((((uint8_t)s[i]) & 0xC0) == 0x80) i++;
+    return i;
+}
+static int utf8_prev(const char* s, int i) {
+    i--;
+    while (i > 0 && (((uint8_t)s[i]) & 0xC0) == 0x80) i--;
+    return i;
+}
+static int is_break(char c) { return c == '_' || c == ' ' || c == '-' || c == '.'; }
+
+// Конец строки, которая начинается с from и влезает в maxw
+static int label_line_end(const char* s, int from, int len, int maxw) {
+    int e = from, best = -1;
+    while (e < len) {
+        int nx = utf8_next(s, e);
+        if (label_w(s, from, nx) > maxw) break;
+        e = nx;
+        if (is_break(s[e - 1])) best = e;       // перенос сразу после разделителя
     }
-    buf[p] = '\0';
-    ui_text_center(w, cx, y, CELL_W, buf, color);
+    if (e == from) e = utf8_next(s, from);      // даже один символ шире — всё равно берём
+    if (e < len && best > from) return best;
+    return e;
+}
+
+static void cell_label(ui_win_t* w, int cx, int y, const char* name, uint32_t color) {
+    const int maxw = CELL_W - 8;
+    int len = 0;
+    while (name[len] && len < 255) len++;
+    int start[LABEL_LINES + 1], n = 0, pos = 0;
+    while (pos < len && n < LABEL_LINES) {
+        start[n++] = pos;
+        pos = label_line_end(name, pos, len, maxw);
+    }
+    char line[256];
+    for (int i = 0; i < n; i++) {
+        int from = start[i], to = (i + 1 < n) ? start[i + 1] : pos;
+        int k = 0;
+        if (i == LABEL_LINES - 1 && pos < len) {
+            // Последняя строка не вместила остаток: начало + "..." + хвост
+            static const char ell[] = "\xE2\x80\xA6";     // «…» — одним знаком, как в Dolphin
+            int tw = label_w(ell, 0, 3);
+            int tail = len;
+            while (tail > from) {                            // хвост с расширением — до 45 % строки
+                int pv = utf8_prev(name, tail);
+                if (label_w(name, pv, len) + tw > maxw * 45 / 100) break;
+                tail = pv;
+            }
+            int head = from;
+            while (head < tail) {
+                int nx = utf8_next(name, head);
+                if (label_w(name, from, nx) + tw + label_w(name, tail, len) > maxw) break;
+                head = nx;
+            }
+            for (int q = from; q < head && k < 240; q++) line[k++] = name[q];
+            for (int q = 0; q < 3; q++) line[k++] = ell[q];
+            for (int q = tail; q < len && k < 254; q++) line[k++] = name[q];
+        } else {
+            for (int q = from; q < to && k < 254; q++) line[k++] = name[q];
+        }
+        line[k] = '\0';
+        ui_text_center(w, cx, y + i * LABEL_LINE_H, CELL_W, line, color);
+    }
 }
 
 static void draw_denied_dialog(ui_win_t* w) {
@@ -403,7 +478,7 @@ int main(void) {
     ov_user_t me;
     if (ov_getpwuid(s_orig_uid, &me)) ov_strlcpy(s_home, me.home, sizeof(s_home));
 
-    char arg[128];
+    char arg[512];
     if (ov_get_arg(arg, sizeof(arg)) > 0 && arg[0]) ov_strlcpy(s_cwd, arg, sizeof(s_cwd));
     if (reload() < 0) { ov_strlcpy(s_cwd, "/", sizeof(s_cwd)); reload(); }
 
@@ -544,7 +619,7 @@ int main(void) {
             if (s_files[i].attr & OV_ATTR_DIR) draw_folder(w, cx + (CELL_W - 38) / 2, cy + 6, sel);
             else {
                 // У программы свой значок -- вшит в её .prg (ресурс ICON), как у .exe
-                char full[160];
+                char full[512];
                 int drawn = 0;
                 if (s_kind[i] == FILE_KIND_EXEC) {
                     path_join(s_cwd, item_name(i), full, sizeof(full));
@@ -575,9 +650,9 @@ int main(void) {
         }
         ui_fill(w, 0, sy, g_ww, STATUS_H, UI_PANEL);
         ui_hline(w, 0, sy, g_ww, UI_BORDER);
-        char status[128];
+        char status[512];
         if (s_sel >= 0) {
-            char full[160];
+            char full[512];
             path_join(s_cwd, item_name(s_sel), full, sizeof(full));
             ext_get_info_string(full, item_name(s_sel), s_files[s_sel].attr, s_files[s_sel].size, status, sizeof(status));
         } else {

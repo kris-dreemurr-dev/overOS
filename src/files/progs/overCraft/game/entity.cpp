@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "entity.h"
+#include "game/icons.h"
 #include "config.h"
 #include "items.h"
 #include "world/world.h"
@@ -79,7 +80,60 @@ bool Entities::init(ov::Renderer& r) {
         if (!models_[t].load(ei.model, tex, hurt)) { err_ = ei.model; return false; }
         has_model_[t] = true;
     }
+    // Броня поверх игрока: одна модель, две развёртки (железо, кожа)
+    static const char* const ARMOR_TEX[2] = { "resources/entities/iron_armor.png", "resources/entities/leather_armor.png" };
+    for (int m = 0; m < 2; m++) {
+        int tex = r.loadTexture(ARMOR_TEX[m]);
+        if (tex < 0) { err_ = ARMOR_TEX[m]; return false; }
+        if (!armor_[m].load("resources/models/armor.mdl", tex, tex)) { err_ = "resources/models/armor.mdl"; return false; }
+    }
+    has_armor_ = true;
     return true;
+}
+
+// Какая часть тела несёт часть брони (по именам из armor.mdl) и за какой
+// слот брони она (0 шлем, 1 нагрудник, 2 поножи, 3 ботинки)
+static void armor_link(const char* n, const char** body, int* slot) {
+    struct L { const char* armor; const char* body; int slot; };
+    static const L T[] = {
+        { "helmet", "head", 0 }, { "chest", "body", 1 }, { "right_sleeve", "right_arm", 1 }, { "left_sleeve", "left_arm", 1 },
+        { "belt", "body", 2 }, { "right_pants", "right_leg", 2 }, { "left_pants", "left_leg", 2 },
+        { "right_boot", "right_leg", 3 }, { "left_boot", "left_leg", 3 },
+    };
+    *body = nullptr; *slot = -1;
+    for (const L& l : T) {
+        const char* a = l.armor; const char* b = n;
+        while (*a && *a == *b) { a++; b++; }
+        if (*a == *b) { *body = l.body; *slot = l.slot; return; }
+    }
+}
+
+static int armor_material(uint16_t id) {
+    if (id >= IRON_HELMET && id <= IRON_BOOTS) return 0;
+    if (id >= LEATHER_HELMET && id <= LEATHER_BOOTS) return 1;
+    return -1;
+}
+
+void Entities::draw_armor(ov::Renderer* r, const Model& body, const Model::Pose& pose, const Mat4& base,
+                          const uint16_t* armor, float light, ArmorSink sink, void* ctx) const {
+    if (!has_armor_ || !armor) return;
+    for (int m = 0; m < 2; m++) {
+        const Model& am = armor_[m];
+        Model::Pose ap;
+        bool any = false;
+        for (int i = 0; i < am.parts(); i++) {
+            const char* bn; int slot;
+            armor_link(am.part(i).name, &bn, &slot);
+            int bi = bn ? body.find(bn) : -1;
+            const bool worn = slot >= 0 && armor[slot] && armor_material(armor[slot]) == m;
+            ap.hide[i] = !worn || bi < 0;
+            if (bi >= 0) { ap.rot[i] = pose.rot[bi]; ap.off[i] = pose.off[bi]; }
+            if (!ap.hide[i]) any = true;
+        }
+        if (!any) continue;
+        if (sink) sink(ctx, am, ap, base);
+        else am.draw(*r, base, ap, false, light);
+    }
 }
 
 int Entities::spawn(uint8_t type, const Vec3& pos) {
@@ -106,31 +160,56 @@ int Entities::count(uint8_t type) const {
     return n;
 }
 
-void Entities::drop(const Vec3& pos, const Vec3& vel, uint16_t id, int count, float delay) {
+void Entities::drop(const Vec3& pos, const Vec3& vel, uint16_t id, int count, float delay, uint16_t wear) {
     if (!item_valid(id) || count <= 0) return;
     int i = spawn(ENT_ITEM, pos);
     if (i < 0) return;
     Entity& e = ents_[i];
     e.body.vel = vel;
     e.item = id;
+    e.wear = wear;
     e.count = count;
     e.pickup = delay;
     e.yaw = rnd() * 6.28f;
 }
 
-void Entities::throw_from(const Player& p, uint16_t id, int count) {
+void Entities::throw_from(const Player& p, uint16_t id, int count, uint16_t wear) {
     Vec3 f = p.forward();
-    drop(p.eye() - Vec3(0, 0.3f, 0), f * 6.0f + Vec3(0, 1.5f, 0), id, count, 1.5f);
+    drop(p.eye() - Vec3(0, 0.3f, 0), f * 6.0f + Vec3(0, 1.5f, 0), id, count, 1.5f, wear);
 }
 
-// Свинья встаёт только на траву под открытым небом, как в оригинале
+// Свет для появления мобов, как в Minecraft: небо гаснет с заходом солнца
+// (ночью из 15 остаётся 4 — «skyDarken» 11), блочный (факелы) — нет
+static int spawn_light(const World& w, int x, int y, int z, float daylight, int* block) {
+    uint8_t l = w.light(x, y, z);
+    float d = (daylight - cfg::NIGHT_LIGHT) / (1.0f - cfg::NIGHT_LIGHT);
+    if (d < 0.0f) d = 0.0f;
+    if (d > 1.0f) d = 1.0f;
+    int sky = (l >> 4) - (int)((1.0f - d) * 11.0f + 0.5f);
+    if (sky < 0) sky = 0;
+    if (block) *block = l & 15;
+    return sky > (l & 15) ? sky : (l & 15);
+}
+
+// Можно ли стоять: твёрдый полный блок под ногами, два блока воздуха над ним
+static bool stand_ok(const World& w, int x, int y, int z) {
+    uint8_t g = w.get(x, y, z);
+    const BlockInfo& bi = block_info(g);
+    if (!bi.solid || bi.shape != SHAPE_CUBE || g == LEAVES) return false;
+    return w.get(x, y + 1, z) == AIR && w.get(x, y + 2, z) == AIR;
+}
+
+// Животное (свинья или корова — spawn_animal_): трава и светло (9 и больше)
+// — днём под небом, ночью только у факелов. Как в Minecraft, это правило
+// света, не времени суток
 bool Entities::try_spawn(World& w, float fx, float fz) {
     int x = ifloor(fx), z = ifloor(fz);
     int top = w.surface(x, z);
     for (int y = top + 3; y >= top - 3 && y > 1; y--) {
         if (w.get(x, y, z) != GRASS) continue;
         if (w.get(x, y + 1, z) != AIR || w.get(x, y + 2, z) != AIR) return false;
-        return spawn(ENT_PIG, Vec3((float)x + 0.5f, (float)y + 1.01f, (float)z + 0.5f)) >= 0;
+        if (spawn_light(w, x, y + 1, z, daylight, nullptr) < 9) return false;
+        return spawn(spawn_animal_, Vec3((float)x + 0.5f, (float)y + 1.01f, (float)z + 0.5f)) >= 0;
     }
     return false;
 }
@@ -144,19 +223,57 @@ int Entities::spawn_near(World& w, const Vec3& at, float rmin, float rmax, int n
     return done;
 }
 
+// Зомби: как враждебные мобы Minecraft — где совсем темно: блочного света
+// нет, неба не больше 7. Высота в столбце случайная (от дна до поверхности),
+// поэтому они появляются и в пещерах днём, и на поверхности ночью
+bool Entities::try_spawn_zombie(World& w, float fx, float fz) {
+    int x = ifloor(fx), z = ifloor(fz);
+    int top = w.surface(x, z) + 1;
+    if (top >= cfg::WORLD_H - 2) top = cfg::WORLD_H - 3;
+    int y = 1 + (int)(rnd() * (float)top);
+    // Вниз до первого места, где можно стоять (не дальше 16 блоков)
+    for (int k = 0; k < 16 && y > 0; k++, y--) {
+        if (!stand_ok(w, x, y, z)) continue;
+        int block = 0;
+        int l = spawn_light(w, x, y + 1, z, daylight, &block);
+        if (block > 0 || l > 7) return false;
+        return spawn(ENT_ZOMBIE, Vec3((float)x + 0.5f, (float)y + 1.01f, (float)z + 0.5f)) >= 0;
+    }
+    return false;
+}
+
 void Entities::update(float dt, World& w, Player& p, Inventory& inv) {
     for (int i = 0; i < MAX; i++) {
         Entity& e = ents_[i];
         if (!e.alive) continue;
         Vec3 d = e.body.pos - p.pos;
         if (d.x * d.x + d.z * d.z > cfg::DESPAWN * cfg::DESPAWN) { e.alive = false; continue; }
+        if (e.body.pos.y < cfg::VOID_Y) { e.alive = false; continue; }   // упали в пустоту
+        // Враждебные дальше 32 блоков понемногу исчезают (в Minecraft — так
+        // же): иначе зомби в дальних пещерах держали бы весь лимит
+        if (e.type == ENT_ZOMBIE && !e.chasing && d.x * d.x + d.y * d.y + d.z * d.z > 32.0f * 32.0f &&
+            rnd() < dt * (1.0f / 30.0f)) { e.alive = false; continue; }
         if (e.type == ENT_ITEM) update_item(e, dt, w, p, inv);
+        else if (e.type == ENT_FALLING) update_falling(e, dt, w);
+        else if (e.type == ENT_ZOMBIE) update_zombie(e, dt, w, p);
         else update_mob(e, dt, w, p);
     }
     spawn_t_ -= dt;
     if (spawn_t_ <= 0.0f) {
         spawn_t_ = 1.5f;
-        if (count(ENT_PIG) < cfg::MAX_PIGS) spawn_near(w, p.pos, cfg::SPAWN_MIN, cfg::SPAWN_MAX, 1);
+        // Кто где появится, решает свет (spawn_light): свиньи — на светлой
+        // траве (ночью не появляются, но и не пропадают), зомби — в темноте,
+        // в том числе в пещерах днём
+        spawn_animal_ = rnd() < 0.5f ? ENT_PIG : ENT_COW;
+        if (count(spawn_animal_) < (spawn_animal_ == ENT_PIG ? cfg::MAX_PIGS : cfg::MAX_COWS))
+            spawn_near(w, p.pos, cfg::SPAWN_MIN, cfg::SPAWN_MAX, 1);
+        spawn_animal_ = ENT_PIG;
+        if (count(ENT_ZOMBIE) < cfg::MAX_ZOMBIES) {
+            for (int tries = 0; tries < 40; tries++) {
+                float a = rnd() * 6.2832f, r = cfg::ZOMBIE_SPAWN_MIN + rnd() * (cfg::ZOMBIE_SPAWN_MAX - cfg::ZOMBIE_SPAWN_MIN);
+                if (try_spawn_zombie(w, p.pos.x + ov::cos(a) * r, p.pos.z + ov::sin(a) * r)) break;
+            }
+        }
     }
 }
 
@@ -165,7 +282,7 @@ void Entities::update_mob(Entity& e, float dt, World& w, Player& p) {
     if (e.hurt > 0.0f) e.hurt -= dt;
     if (e.invuln > 0.0f) e.invuln -= dt;
     phys::Body& b = e.body;
-    bool in_water = w.get(ifloor(b.pos.x), ifloor(b.pos.y + b.h * 0.5f), ifloor(b.pos.z)) == WATER;
+    bool in_water = is_water(w.get(ifloor(b.pos.x), ifloor(b.pos.y + b.h * 0.5f), ifloor(b.pos.z)));
 
     if (e.death > 0.0f) {
         // Падает на бок, через секунду исчезает и роняет добычу
@@ -175,13 +292,18 @@ void Entities::update_mob(Entity& e, float dt, World& w, Player& p) {
             int n = ei.drop_min + (int)(rnd() * (float)(ei.drop_max - ei.drop_min + 1));
             if (ei.drop && n > 0)
                 drop(b.pos + Vec3(0, 0.4f, 0), Vec3(rnd() - 0.5f, 3.0f, rnd() - 0.5f), ei.drop, n, 0.5f);
+            int n2 = ei.drop2_min + (int)(rnd() * (float)(ei.drop2_max - ei.drop2_min + 1));
+            if (ei.drop2 && n2 > 0)
+                drop(b.pos + Vec3(0, 0.5f, 0), Vec3(rnd() - 0.5f, 3.2f, rnd() - 0.5f), ei.drop2, n2, 0.5f);
             return;
         }
         b.vel.x *= 0.9f; b.vel.z *= 0.9f;
     } else {
         // Решения: постоять, побродить; после удара — бежать куда глаза глядят
         e.ai_t -= dt;
-        if (e.panic > 0.0f) {
+        if (e.chasing) {
+            // зомби идёт к игроку: направление выбрал update_zombie
+        } else if (e.panic > 0.0f) {
             e.panic -= dt;
             if (e.ai_t <= 0.0f) { e.target_yaw = (rnd() * 2.0f - 1.0f) * ov::PI; e.ai_t = 0.6f + rnd(); }
             e.walking = true;
@@ -231,12 +353,50 @@ void Entities::update_mob(Entity& e, float dt, World& w, Player& p) {
     if (b.pos.y < -20.0f) e.alive = false;
 }
 
+// Зомби: видит игрока ближе ZOMBIE_SIGHT — идёт к нему и бьёт вплотную
+// (раз в секунду); иначе бродит как свинья. Днём под открытым небом горит
+void Entities::update_zombie(Entity& e, float dt, World& w, Player& p) {
+    if (e.death > 0.0f) { update_mob(e, dt, w, p); return; }
+    phys::Body& b = e.body;
+    if (e.attack_t > 0.0f) e.attack_t -= dt;
+    Vec3 to = p.pos - b.pos;
+    float horiz = ov::sqrt(to.x * to.x + to.z * to.z);
+    const bool chase = !p.dead && !p.creative && horiz < cfg::ZOMBIE_SIGHT && ov::fabs(to.y) < 8.0f;
+    e.panic = 0.0f;                                         // не убегает, когда бьют
+    if (chase) {
+        e.target_yaw = ov::atan2(to.x, -to.z);
+        e.walking = horiz > 0.9f;
+        if (horiz < 1.4f && ov::fabs(to.y) < 1.6f && e.attack_t <= 0.0f) {
+            if (p.attacked(cfg::ZOMBIE_DAMAGE)) {
+                float k = horiz > 1e-3f ? 1.0f / horiz : 0.0f;
+                p.vel.x += to.x * k * 6.0f;
+                p.vel.z += to.z * k * 6.0f;
+                p.vel.y = 4.0f;
+            }
+            e.attack_t = 1.0f;
+        }
+    }
+    // Солнце: на открытом небе днём — урон раз в секунду, вспышка
+    uint8_t l = w.light(ifloor(b.pos.x), ifloor(b.pos.y + 1.6f), ifloor(b.pos.z));
+    if (daylight > 0.75f && (l >> 4) == 15 && !is_water(w.get(ifloor(b.pos.x), ifloor(b.pos.y + 0.5f), ifloor(b.pos.z)))) {
+        e.burn_t += dt;
+        if (e.burn_t >= 1.0f) {
+            e.burn_t = 0.0f;
+            e.health -= 1;
+            e.hurt = 0.3f;
+            if (e.health <= 0) { e.health = 0; e.death = 0.001f; }
+        }
+    }
+    e.chasing = chase;
+    update_mob(e, dt, w, p);
+}
+
 void Entities::update_item(Entity& e, float dt, World& w, Player& p, Inventory& inv) {
     phys::Body& b = e.body;
     e.age += dt;
     if (e.pickup > 0.0f) e.pickup -= dt;
-    if (e.age > cfg::ITEM_LIFETIME) { e.alive = false; return; }
-    bool in_water = w.get(ifloor(b.pos.x), ifloor(b.pos.y), ifloor(b.pos.z)) == WATER;
+    if (e.age > cfg::ITEM_LIFETIME || b.pos.y < cfg::VOID_Y) { e.alive = false; return; }
+    bool in_water = is_water(w.get(ifloor(b.pos.x), ifloor(b.pos.y), ifloor(b.pos.z)));
     if (in_water) b.vel.y += (1.0f - b.vel.y) * (dt * 3.0f > 1.0f ? 1.0f : dt * 3.0f);
     else b.vel.y -= cfg::GRAVITY * dt;
     // Трение: на земле предмет быстро останавливается
@@ -248,15 +408,42 @@ void Entities::update_item(Entity& e, float dt, World& w, Player& p, Inventory& 
     // Застрял в блоке (поставили сверху) — вытолкнуть вверх
     if (phys::collides(w, b.pos, b.hw, b.h)) b.pos.y += 4.0f * dt;
 
-    if (e.pickup <= 0.0f && !p.dead) {
+    if (e.pickup <= 0.0f && !p.dead && !p.spectator) {
         // Как в оригинале: коробка игрока, расширенная на блок вбок и на полблока вверх-вниз
         float r = cfg::PICKUP_RANGE;
         if (ov::fabs(b.pos.x - p.pos.x) < 0.3f + r && ov::fabs(b.pos.z - p.pos.z) < 0.3f + r &&
             b.pos.y + b.h > p.pos.y - 0.5f && b.pos.y < p.pos.y + p.height() + 0.5f) {
-            e.count = inv.add(e.item, e.count);
+            e.count = inv.add(e.item, e.count, e.wear);
             if (e.count <= 0) e.alive = false;
         }
     }
+}
+
+// Падающий блок, как FallingBlockEntity в Minecraft: за тик скорость -0.04
+// блока, потом * 0.98 (у нас — то же в секундах: 16 бл/с², сопротивление);
+// коснулся земли — снова блок в своей клетке (занята — выпадает предметом)
+void Entities::spawn_falling(World& w, int x, int y, int z, uint8_t block) {
+    int i = spawn(ENT_FALLING, Vec3((float)x + 0.5f, (float)y, (float)z + 0.5f));
+    if (i < 0) { w.set(x, y, z, block); return; }          // мест нет — пусть пока висит
+    ents_[i].item = block;
+    ents_[i].count = 1;
+    ents_[i].yaw = 0.0f;
+}
+
+void Entities::update_falling(Entity& e, float dt, World& w) {
+    phys::Body& b = e.body;
+    e.age += dt;
+    if (b.pos.y < cfg::VOID_Y || e.age > 30.0f) { e.alive = false; return; }
+    b.vel.x = b.vel.z = 0.0f;
+    b.vel.y -= 16.0f * dt;
+    b.vel.y -= b.vel.y * 0.404f * dt;                      // 0.98 за тик
+    phys::move(w, b, b.vel * dt);
+    if (!b.on_ground) return;
+    const int x = ifloor(b.pos.x), y = ifloor(b.pos.y + 0.5f), z = ifloor(b.pos.z);
+    const uint8_t at = w.get(x, y, z);
+    e.alive = false;
+    if (at == AIR || is_water(at)) w.set(x, y, z, (uint8_t)e.item);
+    else drop(Vec3(b.pos.x, b.pos.y + 0.3f, b.pos.z), Vec3(0, 2.0f, 0), e.item, 1, 0.5f);
 }
 
 int Entities::raycast(const Vec3& from, const Vec3& dir, float max_dist, float* dist) const {
@@ -264,7 +451,7 @@ int Entities::raycast(const Vec3& from, const Vec3& dir, float max_dist, float* 
     float bd = max_dist;
     for (int i = 0; i < MAX; i++) {
         const Entity& e = ents_[i];
-        if (!e.alive || e.type == ENT_ITEM || e.death > 0.0f) continue;
+        if (!e.alive || e.type == ENT_ITEM || e.type == ENT_FALLING || e.death > 0.0f) continue;
         const phys::Body& b = e.body;
         float t = ray_box(from, dir, Vec3(b.pos.x - b.hw, b.pos.y, b.pos.z - b.hw), Vec3(b.pos.x + b.hw, b.pos.y + b.h, b.pos.z + b.hw));
         if (t >= 0.0f && t < bd) { bd = t; best = i; }
@@ -293,7 +480,7 @@ void Entities::attack(int i, int damage, const Vec3& from) {
     if (e.health <= 0) { e.health = 0; e.death = 0.001f; }
 }
 
-void Entities::draw_mob(ov::Renderer& r, const Entity& e) const {
+void Entities::draw_mob(ov::Renderer& r, const Entity& e, float light) const {
     const Model& m = models_[e.type];
     const EntityInfo& ei = ENTITIES[e.type];
     Model::Pose pose;
@@ -312,44 +499,55 @@ void Entities::draw_mob(ov::Renderer& r, const Entity& e) const {
         } else if (n[0] == 'l' && n[1] == 'e' && n[2] == 'g') {   // leg0..leg3: по диагонали в такт
             int k = n[3] - '0';
             pose.rot[i].x = (k == 0 || k == 3) ? sw : -sw;
+        } else if (n[0] == 'r' || (n[0] == 'l' && n[1] == 'e' && n[2] == 'f')) {   // right_*/left_* (зомби)
+            bool right = n[0] == 'r';
+            bool arm = right ? n[6] == 'a' : n[5] == 'a';
+            if (arm) pose.rot[i].x = 1.45f + (right ? 0.08f : -0.08f) * ov::sin(e.walk_dist * 2.0f);   // руки вперёд
+            else pose.rot[i].x = right ? sw : -sw;
         }
     }
-    m.draw(r, base, pose, e.hurt > 0.0f || e.death > 0.0f);
+    m.draw(r, base, pose, e.hurt > 0.0f || e.death > 0.0f, light);
 }
 
-void Entities::draw(ov::Renderer& r, const Vec3& eye) const {
-    const float far2 = (float)(cfg::VIEW_RADIUS * cfg::CHUNK) * (float)(cfg::VIEW_RADIUS * cfg::CHUNK);
+void Entities::draw(ov::Renderer& r, const Vec3& eye, const World& w) const {
+    const float far2 = (float)(w.radius() * cfg::CHUNK) * (float)(w.radius() * cfg::CHUNK);
     for (int i = 0; i < MAX; i++) {
         const Entity& e = ents_[i];
         if (!e.alive) continue;
         Vec3 d = e.body.pos - eye;
         if (d.x * d.x + d.z * d.z > far2) continue;
+        if (e.type == ENT_FALLING) {                         // блок целиком, как стоял
+            r.drawLit(shapes::held(e.item), Mat4::translate(e.body.pos + Vec3(0, 0.49f, 0)) * Mat4::scale(0.98f),
+                      w.brightness(e.body.pos + Vec3(0, 0.5f, 0), daylight));
+            continue;
+        }
         if (e.type != ENT_ITEM) {
-            if (has_model_[e.type]) draw_mob(r, e);
+            if (has_model_[e.type]) draw_mob(r, e, w.brightness(e.body.pos + Vec3(0, e.body.h * 0.6f, 0), daylight));
             continue;
         }
         // Предмет: крутится и покачивается над землёй
         float spin = e.age * 1.6f + e.yaw;
         float bob = ov::sin(e.age * 2.5f + e.yaw) * 0.05f + 0.12f;
-        bool block = item_is_block(e.item);
+        bool block = item_is_block(e.item) && BLOCKS[e.item].shape == SHAPE_CUBE;
         float s = block ? 0.25f : 0.4f;
         int copies = e.count > 16 ? 3 : (e.count > 1 ? 2 : 1);
         for (int k = 0; k < copies; k++) {
             Vec3 off((float)k * 0.06f, (float)k * 0.05f, (float)k * 0.04f);
             Mat4 m = Mat4::translate(e.body.pos + Vec3(0, bob + s * 0.5f, 0) + off) * Mat4::rotateY(spin) * Mat4::scale(s);
-            r.draw(shapes::held(e.item), m);
+            r.drawLit(shapes::held(e.item), m, w.brightness(e.body.pos + Vec3(0, 0.3f, 0), daylight));
         }
     }
 }
 
-void Entities::draw_player(ov::Renderer& r, const Player& p, uint16_t held, float swing) const {
+void Entities::draw_player(ov::Renderer& r, const Player& p, uint16_t held, float swing, float light,
+                           const uint16_t* armor) const {
     if (!has_model_[ENT_PLAYER]) return;
     const Model& m = models_[ENT_PLAYER];
     const EntityInfo& ei = ENTITIES[ENT_PLAYER];
     Mat4 base = Model::world_matrix(p.pos, p.body_yaw, ei.scale);
     Model::Pose pose;
-    float ph = p.walk_dist * 2.4f;
-    float sw = ov::sin(ph) * 0.9f * p.walk_amount;
+    float ph = p.limb_dist * 2.4f;
+    float sw = ov::sin(ph) * 0.9f * p.limb_amount;
     int ra = -1;
     for (int i = 0; i < m.parts(); i++) {
         const char* n = m.part(i).name;
@@ -380,12 +578,42 @@ void Entities::draw_player(ov::Renderer& r, const Player& p, uint16_t held, floa
             if (n[0] == 'h' || arm || n[0] == 'b') off.y = -1.0f;
         }
     }
-    m.draw(r, base, pose, p.hurt_time > 0.0f);
+    m.draw(r, base, pose, p.hurt_time > 0.0f, light);
+    draw_armor(&r, m, pose, base, armor, light, nullptr, nullptr);
     // Предмет в правой руке: у кисти (пиксели части — от плеча)
     if (held && ra >= 0) {
         Mat4 hm = m.part_matrix(base, pose, ra) * Mat4::translate(Vec3(0.0f, -10.0f, -2.0f));
-        if (item_is_block(held)) hm = hm * Mat4::rotateY(0.78f) * Mat4::scale(6.0f);
+        if (item_is_block(held) && BLOCKS[held].shape == SHAPE_CUBE) hm = hm * Mat4::rotateY(0.78f) * Mat4::scale(6.0f);
         else hm = hm * Mat4::rotateX(-1.2f) * Mat4::rotateY(1.5708f) * Mat4::scale(10.0f);
-        r.draw(shapes::held(held), hm);
+        if (light >= 0.0f) r.drawLit(shapes::held(held), hm, light);
+        else r.draw(shapes::held(held), hm);
     }
+}
+
+// Игрок в инвентаре, как в Minecraft: стоит в рамке, корпус и голова
+// поворачиваются к курсору (atan смещения / 40 пикселей интерфейса: корпус
+// на 20°, голова на 40°, кивок на 20°), на нём — надетая броня
+static void preview_sink(void*, const Model& m, const Model::Pose& pose, const Mat4& base) { icons::preview_model(m, pose, base); }
+
+void Entities::preview_player(ui_win_t* w, int x, int y, int ww, int hh, int mx, int my, int s, const uint16_t* worn) const {
+    if (!has_model_[ENT_PLAYER]) return;
+    const Model& m = models_[ENT_PLAYER];
+    const float k = (float)hh * 0.9f / 32.0f;                      // 32 пикселя модели — рост
+    const int fx = x + ww / 2, fy = y + hh - (int)((float)hh * 0.04f);
+    const float eye_y = (float)fy - 28.0f * k;
+    const float fa = ov::atan2((float)(mx - fx), 40.0f * (float)s), ga = ov::atan2(eye_y - (float)my, 40.0f * (float)s);
+    // Знаки проверены кадром стенда (PREVIEWSHOT): курсор справа — корпус и
+    // голова к нему (смотрим на перёд модели, её +X у нас слева), выше глаз — кивок вверх
+    const float body_yaw = fa * 0.349f, head_rel = fa * 0.349f, pitch = ga * 0.349f;
+    Model::Pose pose;
+    for (int i = 0; i < m.parts(); i++) {
+        const char* n = m.part(i).name;
+        if (n[0] == 'h') { pose.rot[i].y = head_rel; pose.rot[i].x = pitch; }
+        else if (n[0] == 'r' && n[6] == 'a') pose.rot[i].z = 0.08f;
+        else if (n[0] == 'l' && n[5] == 'a') pose.rot[i].z = -0.08f;
+    }
+    const Mat4 base = Mat4::rotateY(body_yaw) * Mat4::scale(k);
+    icons::preview_begin(w, x, y, ww, hh, fx, fy);
+    icons::preview_model(m, pose, base);
+    draw_armor(nullptr, m, pose, base, worn, -1.0f, preview_sink, nullptr);
 }

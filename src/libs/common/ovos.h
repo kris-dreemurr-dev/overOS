@@ -80,7 +80,7 @@ typedef struct {
     uint8_t  attr;           // 0x10 — каталог
     uint32_t size;
     uint32_t cluster;
-    char     clean_name[64]; // длинное имя (LFN), если есть
+    char     clean_name[256]; // полное длинное имя (LFN), до 255 байт UTF-8
 } __attribute__((packed)) ov_dirent_t;
 #define OV_ATTR_DIR 0x10
 static inline int      ov_listdir(const char* p, ov_dirent_t* out, int max) { return (int)ov_sc(16, (uint64_t)p, (uint64_t)out, (uint64_t)max); }
@@ -242,6 +242,99 @@ typedef struct {
 } ov_cpu_sensors_t;
 static inline int ov_cpu_sensors(ov_cpu_sensors_t* out) { return (int)ov_sc(143, (uint64_t)out, 0, 0); }
 
+// Сведения о железе (сисколл 144): ядро отдаёт сырые данные, разбирает программа.
+// Возврат: сколько байт записано, -1 — нет данных. Серийные номера в SMBIOS
+// видит только root (у остальных они забиты '*').
+#define OV_HW_SMBIOS  0   // ov_smbios_hdr_t + таблица SMBIOS
+#define OV_HW_PCI     1   // массив ov_pci_dev_t
+#define OV_HW_POWER   2   // ov_hw_power_t
+#define OV_HW_DISPLAY 3   // ov_hw_display_t
+#define OV_HW_VIDEO   4   // ov_hw_video_t: режимы экрана, EDID, почему выбран текущий
+#define OV_HW_IGPU    5   // ov_hw_igpu_t: регистры дисплея встроенной графики Intel
+typedef struct {
+    uint8_t  major, minor, docrev, is64;
+    uint32_t len, count, addr;
+} ov_smbios_hdr_t;
+typedef struct {
+    uint8_t  bus, dev, fn, hdr;
+    uint8_t  cls, sub, progif, rev;
+    uint16_t vendor, device, sub_vendor, sub_device;
+    uint16_t command, status;
+    uint8_t  irq, link_gen, link_width, link_max_gen, link_max_width;
+    uint8_t  pad[3];
+    uint32_t bar[6];
+} ov_pci_dev_t;
+typedef struct {
+    uint32_t microcode;
+    uint32_t rapl;                 // 1 пакет, 2 ядра, 4 встроенная графика, 8 память
+    uint32_t energy_unit;          // Дж = счётчик / 2^energy_unit
+    uint32_t tdp_mw;
+    uint32_t pkg_raw, core_raw, gpu_raw, dram_raw;
+    int32_t  gpu_temp_c;           // дискретная NVIDIA, -1 — нет или спит
+    uint16_t gpu_vendor, gpu_device;
+    uint32_t gpu_boot0;
+    uint64_t tsc;
+} ov_hw_power_t;
+typedef struct {
+    uint32_t width, height, pitch, bpp, lfb, vram_kb;
+    uint16_t vbe_version, wc;
+    uint32_t oem_rev;
+    char     oem[80], vendor[64], product[64];
+} ov_hw_display_t;
+// Как загрузчик выбрал режим (src/boot/bootvideo.h): source 1 — display.cfg,
+// 2 — родное разрешение из EDID, 3 — сам (EDID нет), 4 — вручную в меню
+#define OV_VIDEO_MAX_MODES 48
+typedef struct {
+    uint32_t magic;
+    uint16_t count, cur_w, cur_h;
+    uint8_t  source, edid_ok;
+    uint16_t edid_w, edid_h, cfg_w, cfg_h;
+    struct { uint16_t w, h; } __attribute__((packed)) modes[OV_VIDEO_MAX_MODES];
+    uint8_t  edid[128];
+    char     cfg[64];
+} __attribute__((packed)) ov_hw_video_t;
+#define OV_IGPU_REGS 128
+typedef struct {
+    uint16_t vendor, device, gmch_ctl, pci_cmd;
+    uint32_t bdsm, nregs;
+    uint64_t mmio, aperture;
+    uint32_t surf_pte[3], gtt_entries;
+    struct { uint32_t off, val; } regs[OV_IGPU_REGS];
+} ov_hw_igpu_t;
+// Смена разрешения на лету (сисколлы 145/146). kind: 0 — только VBE (новый
+// режим со следующей загрузки), 1 — Bochs/QEMU, 2 — Intel (panel fitter).
+// Режим не больше max_w x max_h (загрузочного). set: 0 — готово, -1 — нет
+// драйвера, -2 — размер не годится, -3 — железо не приняло, -4 — нужен root
+typedef struct {
+    uint16_t kind, max_w, max_h, panel_w, panel_h, cur_w, cur_h, pad;
+} ov_display_info_t;
+static inline int ov_display_info(ov_display_info_t* o) { return (int)(int64_t)ov_sc(145, (uint64_t)o, 0, 0); }
+// Аппаратный курсор (сисколл 147, только композитор/root): картинка 64x64 ARGB
+static inline int ov_hwcursor_available(void) { return (int)(int64_t)ov_sc(147, 0, 0, 0); }
+static inline int ov_hwcursor_image(const uint32_t* argb64, int hx, int hy) { return (int)(int64_t)ov_sc(147, 1, (uint64_t)argb64, (uint64_t)(hx & 0xFF) | ((uint64_t)(hy & 0xFF) << 8)); }
+static inline int ov_hwcursor_show(int on) { return (int)(int64_t)ov_sc(147, 2, (uint64_t)on, 0); }
+
+// ---- рисование на GPU (Intel HD Haswell; syscall 148) ----
+// Типы — в ovgpu.h (его же подключает стенд движка на ПК)
+#include "ovgpu.h"
+static inline int ov_gpu_available(void) { return (int)ov_sc(148, 0, 0, 0); }
+// 0 — нарисовано; -1 нет GPU, -2 неверные параметры или память, -3 нет места,
+// -4 GPU завис, -16 GPU занят другой программой
+static inline int ov_gpu_draw(ov_gpu_draw_t* d) { return (int)(int64_t)ov_sc(148, 1, (uint64_t)d, 0); }
+// Дождаться метки вызова с OV_GPU_ASYNC: >= 0 — сколько GPU выполнял пачку
+// (мкс, по его меткам времени), -1 — нет такой метки, -4 — GPU завис
+static inline int64_t ov_gpu_wait(uint32_t fence, uint32_t ms) { return (int64_t)ov_sc(148, 2, fence, ms); }
+// Загрузка встроенной графики (для диспетчера задач): 0 — готово
+static inline int ov_gpu_stats(ov_gpu_stats_t* out) { return (int)(int64_t)ov_sc(148, 3, (uint64_t)out, 0); }
+// Буфер в памяти GPU: 0 — создан (va, handle в b); -1 нет GPU, -2 размер, -3 нет места
+static inline int ov_gpu_bo_create(ov_gpu_bo_t* b) { return (int)(int64_t)ov_sc(148, 4, (uint64_t)b, 0); }
+static inline int ov_gpu_bo_destroy(uint32_t handle) { return (int)(int64_t)ov_sc(148, 5, handle, 0); }
+// Кадр с вершинным шейдером: ответы как у ov_gpu_draw; -3 — вызовы не влезли в пачку
+static inline int ov_gpu_frame(ov_gpu_frame_t* f) { return (int)(int64_t)ov_sc(148, 6, (uint64_t)f, 0); }
+static inline int ov_gpu_zread(ov_gpu_zread_t* z) { return (int)(int64_t)ov_sc(148, 7, (uint64_t)z, 0); }
+static inline int ov_display_set(int w, int h) { return (int)(int64_t)ov_sc(146, (uint64_t)w, (uint64_t)h, 0); }
+static inline int ov_hwinfo(int what, void* buf, uint32_t size) { return (int)(int64_t)ov_sc(144, (uint64_t)what, (uint64_t)buf, size); }
+
 // Физическая память системы: всего и занято, в байтах
 typedef struct { uint64_t total, used; } ov_meminfo_t;
 static inline int ov_meminfo(ov_meminfo_t* out) { return (int)ov_sc(128, (uint64_t)out, 0, 0); }
@@ -399,6 +492,32 @@ static inline int      ov_shm_destroy(int id)          { return (int)ov_sc(108, 
 // --- Аудио (подкоманды сисколла 70) ---
 static inline int64_t  ov_audio(uint64_t cmd, uint64_t a, uint64_t b) { return (int64_t)ov_sc(70, cmd, a, b); }
 
+// --- Сеть: Ring-3 UDP-сокеты через /drivers/net.drv (сисколл 156) ---
+#define OV_UDP_OPEN   1
+#define OV_UDP_CLOSE  2
+#define OV_UDP_SEND   3
+#define OV_UDP_RECV   4
+#define OV_UDP_MY_IP  5
+#define OV_UDP_PORT   6
+
+typedef struct {
+    uint32_t ip;         // IPv4 в host-order (например 0xC0A80064 = 192.168.0.100)
+    uint16_t port;       // UDP-порт в host-order (например 27910)
+    uint16_t len;        // длина payload (до 1472 байт)
+    uint8_t  data[1472]; // данные пакета
+} __attribute__((packed)) ov_udp_pkt_t;
+
+static inline int      ov_udp_open(uint16_t port) { return (int)(int64_t)ov_sc(156, OV_UDP_OPEN, port, 0); }
+static inline int      ov_udp_close(int sock)     { return (int)(int64_t)ov_sc(156, OV_UDP_CLOSE, (uint64_t)sock, 0); }
+static inline int      ov_udp_send(int sock, const ov_udp_pkt_t* pkt) {
+    return (int)(int64_t)ov_sc(156, OV_UDP_SEND, (uint64_t)sock, (uint64_t)pkt);
+}
+static inline int      ov_udp_recv(int sock, ov_udp_pkt_t* out) {
+    return (int)(int64_t)ov_sc(156, OV_UDP_RECV, (uint64_t)sock, (uint64_t)out);
+}
+static inline uint32_t ov_udp_my_ip(void)         { return (uint32_t)ov_sc(156, OV_UDP_MY_IP, 0, 0); }
+static inline uint16_t ov_udp_port(int sock)      { return (uint16_t)ov_sc(156, OV_UDP_PORT, (uint64_t)sock, 0); }
+
 // --- Мелочи без libc ---
 static inline void* ov_memset(void* d, int c, size_t n) {
     void* r = d;
@@ -430,5 +549,24 @@ static inline int ov_streq(const char* a, const char* b) {
         void* ov_bind_ptr_ = (void*)(uintptr_t)ov_bind_addr_;             \
         ov_memcpy((void*)&(fnptr), &ov_bind_ptr_, sizeof(void*));          \
     } while (0)
+
+// Чтение кольцевого буфера логов ядра (dmesg)
+static inline int64_t ov_klog(char* buf, uint32_t max_len) {
+    return (int64_t)ov_sc(157, (uint64_t)buf, (uint64_t)max_len, 0);
+}
+
+// Ring-3 TCP Client поверх /drivers/net.drv (сисколл 156, ops 10..13)
+static inline int ov_tcp_connect(uint32_t ip, uint16_t port) {
+    return (int)(int64_t)ov_sc(156, 10, ((uint64_t)ip << 16) | (uint64_t)port, 0);
+}
+static inline int64_t ov_tcp_send(int sock, const void* buf, uint32_t len) {
+    return (int64_t)ov_sc(156, 11, ((uint64_t)(uint32_t)sock << 32) | (uint64_t)len, (uint64_t)buf);
+}
+static inline int64_t ov_tcp_recv(int sock, void* buf, uint32_t max_len) {
+    return (int64_t)ov_sc(156, 12, ((uint64_t)(uint32_t)sock << 32) | (uint64_t)max_len, (uint64_t)buf);
+}
+static inline int ov_tcp_close(int sock) {
+    return (int)(int64_t)ov_sc(156, 13, (uint64_t)(uint32_t)sock, 0);
+}
 
 #endif

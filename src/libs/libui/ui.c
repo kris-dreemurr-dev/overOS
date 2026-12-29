@@ -149,8 +149,10 @@ static void ui_handle(struct ui_win* w, const ov_msg_t* m) {
                 w->buttons &= ~1;
             } else if (e->kind == WP_MOUSE_LEAVE) {
                 w->mx = -1; w->my = -1;
+            } else if (e->kind == WP_MOUSE_BTN) {
+                w->buttons = (w->buttons & 1) | (e->buttons & 6);   // правая и средняя без захвата
             } else {
-                w->buttons = e->buttons;
+                w->buttons = (w->buttons & 6) | (e->buttons & 1);
             }
             break;
         }
@@ -573,6 +575,7 @@ int ui_icon(ui_win_t* w, int x, int y, int size, const char* name, uint32_t tint
 int ui_hand_over(const char* app_id, const char* path) {
     int server = ov_lookup(WP_SERVICE_NAME);
     if (server < 0 || !app_id || !app_id[0] || !path) return 0;
+    if (ov_strlen(path) >= WP_OPEN_PATH) return 0;   // обрезанный путь открыл бы не тот файл
 
     wp_open_t o;
     ov_memset(&o, 0, sizeof(o));

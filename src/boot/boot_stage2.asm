@@ -66,6 +66,7 @@ stage2_start:
     mov si, msg_fat_load
     call print
     call fat_load_kernel
+    call fat_load_config            ; /sys/display.cfg -> 0x6800 (нет файла — пустая строка)
 
     mov si, msg_ok
     call print

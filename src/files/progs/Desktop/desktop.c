@@ -13,6 +13,65 @@
 
 static int s_alt_down   = 0;
 static int s_shift_down = 0;
+static int s_ctrl_down  = 0;
+
+// Счётчик кадров композитора (Ctrl+Alt+F11): сколько кадров какого вида и
+// сколько они стоили — строка в панели задач, раз в секунду. Быстрый кадр —
+// только окна, приславшие кадр (window_blit_committed); полный — вся сцена;
+// курсор — только строки под ним
+char g_comp_stats[200];
+static int s_stats_on;
+static uint32_t s_n_fast, s_n_full, s_n_cur;
+static uint64_t s_t_fast, s_t_full, s_t_cur;
+static uint64_t s_t_mouse, s_t_time;                // системные вызовы цикла: мышь, часы
+extern uint64_t g_ws_active_tsc;                     // wserver.c: работа между снами
+extern uint32_t g_ws_wakes;
+static void stats_add(char* o, int* n, const char* s) { while (*s && *n < 198) o[(*n)++] = *s++; o[*n] = 0; }
+static void stats_num(char* o, int* n, uint64_t v) {
+    char t[24];
+    int k = 0;
+    do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k && *n < 198) o[(*n)++] = t[--k];
+    o[*n] = 0;
+}
+static void stats_ms(char* o, int* n, uint64_t tsc, uint32_t frames, uint64_t tsc_ms) {
+    uint64_t us = (frames && tsc_ms) ? tsc * 1000 / tsc_ms / frames : 0;   // мкс на кадр
+    stats_num(o, n, us / 1000);
+    stats_add(o, n, ".");
+    stats_num(o, n, (us / 100) % 10);
+}
+static void stats_second(uint64_t tsc_ms) {
+    if (!s_stats_on) { g_comp_stats[0] = 0; return; }
+    char* o = g_comp_stats;
+    int n = 0;
+    stats_add(o, &n, "кадры ");
+    stats_num(o, &n, s_n_fast + s_n_full + s_n_cur);
+    stats_add(o, &n, ": быстрых ");
+    stats_num(o, &n, s_n_fast);
+    stats_add(o, &n, " по ");
+    stats_ms(o, &n, s_t_fast, s_n_fast, tsc_ms);
+    stats_add(o, &n, " мс, полных ");
+    stats_num(o, &n, s_n_full);
+    stats_add(o, &n, " по ");
+    stats_ms(o, &n, s_t_full, s_n_full, tsc_ms);
+    stats_add(o, &n, " мс, курсор ");
+    stats_num(o, &n, s_n_cur);
+    // Главный цикл за секунду: пробуждений, работы всего (мс), из неё — мышь и часы
+    stats_add(o, &n, " | цикл ");
+    stats_num(o, &n, g_ws_wakes);
+    stats_add(o, &n, "/с ");
+    stats_ms(o, &n, g_ws_active_tsc, 1, tsc_ms);
+    stats_add(o, &n, " мс (мышь ");
+    stats_ms(o, &n, s_t_mouse, 1, tsc_ms);
+    stats_add(o, &n, ", часы ");
+    stats_ms(o, &n, s_t_time, 1, tsc_ms);
+    stats_add(o, &n, ")");
+    g_ws_active_tsc = 0;
+    g_ws_wakes = 0;
+    s_t_mouse = s_t_time = 0;
+    s_n_fast = s_n_full = s_n_cur = 0;
+    s_t_fast = s_t_full = s_t_cur = 0;
+}
 static int s_fb_fd      = -1;
 
 // Настройки сеанса (~/.config/desktop.json): у каждого пользователя свои обои,
@@ -72,9 +131,29 @@ int main(void) {
     uint64_t tsc_ms = sys_get_tsc_per_ms();     // 0 — калибровки нет, тогда без ограничения кадров
     uint64_t last_frame = 0, last_cursor = 0;
     int cursor_pending = 0;
+    uint64_t last_mode_check = 0;
     while (1) {
         int need_redraw = redraw_next;
         redraw_next = 0;
+
+        // Разрешение могли сменить на лету (overSettings → «Экран»): четыре
+        // раза в секунду сверяемся с /dev/fb0 и перекладываем всё под новый размер
+        uint64_t mode_ms = ov_ms();
+        if (mode_ms - last_mode_check >= 250) {
+            last_mode_check = mode_ms;
+            int was_hw = gfx_cursor_is_hw();
+            gfx_cursor_hw_recheck();
+            if (was_hw != gfx_cursor_is_hw()) need_redraw = 1;   // вернуть/убрать программный
+            if (gfx_screen_changed()) {
+                gfx_load_wallpaper(g_wallpaper_path);
+                window_screen_changed();
+                g_menu_open = 0;
+                g_power_menu_open = 0;
+                g_active_popup = POPUP_NONE;
+                prev_mx = -1;
+                need_redraw = 1;
+            }
+        }
 
         // Запросы клиентов (новые окна, готовые кадры) и упавшие клиенты
         if (wserver_poll(0)) need_redraw = 1;
@@ -99,7 +178,10 @@ int main(void) {
         }
 
         user_mouse_t ms;
-        if (sys_get_mouse(&ms) == 0) {
+        const uint64_t tm0 = rdtsc_now();
+        const int mouse_ok = sys_get_mouse(&ms);
+        s_t_mouse += rdtsc_now() - tm0;
+        if (mouse_ok == 0) {
             redraw_next = wserver_poll(10);
             continue;
         }
@@ -109,7 +191,9 @@ int main(void) {
         // Мышь захвачена игрой: смещения уходят ей, а для остального рабочего
         // стола курсор стоит в центре её окна и кнопки не нажаты
         if (window_grab_active()) {
+            const uint64_t tg0 = rdtsc_now();
             window_grab_feed(&cursor_x, &cursor_y);
+            s_t_mouse += rdtsc_now() - tg0;
             ms.buttons = 0;
         }
         int left_pressed  = (ms.buttons & 1);
@@ -128,18 +212,38 @@ int main(void) {
                              g_active_popup != POPUP_NONE || window_hover_dirty(cursor_x, cursor_y)))
             need_redraw = 1;
 
+        const uint64_t tt0 = rdtsc_now();
         sys_get_time(&real_time);
+        s_t_time += rdtsc_now() - tt0;
         if (real_time.sec != prev_sec) {
             prev_sec = real_time.sec;
+            stats_second(tsc_ms);
             need_redraw = 1;
         }
         // Уведомления: новые из ядра, отсчёт времени показа
         if (notifier_tick(cursor_x, cursor_y)) need_redraw = 1;
 
         // --- Клавиатура: Meta-кнопка, переключение раскладки и отправка окнам ---
+        // Перерисовка нужна только клавишам самого рабочего стола (Meta, смена
+        // раскладки, Caps Lock — замок на панели) и пока открыто его меню.
+        // Остальные просто уходят окну: раньше любая клавиша давала полный
+        // кадр, и в игре с зажатой W (повтор ~30 раз в секунду) половина
+        // кадров композитора была полной перерисовкой вместо быстрой
         uint8_t sc = sys_get_key();
         while (sc != 0) {
-            need_redraw = 1;
+            if (g_menu_open || g_power_menu_open || g_ctx_menu.active || g_active_popup != POPUP_NONE ||
+                sc == 0x5B || sc == 0x5C || sc == 0x3A)
+                need_redraw = 1;
+            if (sc == 0x1D) s_ctrl_down = 1;
+            else if (sc == 0x9D) s_ctrl_down = 0;
+            if (sc == 0x57 && s_ctrl_down && s_alt_down) {     // Ctrl+Alt+F11 — счётчик кадров
+                s_stats_on = !s_stats_on;
+                s_n_fast = s_n_full = s_n_cur = 0;
+                s_t_fast = s_t_full = s_t_cur = 0;
+                g_comp_stats[0] = 0;
+                if (s_stats_on) { char* o = g_comp_stats; int n = 0; stats_add(o, &n, "кадры: считаю..."); }
+                need_redraw = 1;
+            }
 
             // [КЛАВИША META]: Открытие и закрытие меню Пуск
             if (sc == 0x5B || sc == 0x5C) {
@@ -162,11 +266,15 @@ int main(void) {
             if (g_has_layout2 && (((sc == 0x2A || sc == 0x36) && s_alt_down) || (sc == 0x38 && s_shift_down))) {
                 g_layout_ru = !g_layout_ru;
                 settings_save();
+                need_redraw = 1;                     // индикатор раскладки
             }
 
             window_post_key(sc);
             sc = sys_get_key();
         }
+
+        // ПКМ и СКМ — и окну программы (свою кнопку видит, например, инвентарь игры)
+        if ((ms.buttons & 6) != (prev_buttons & 6) && cursor_y < bar_y) window_post_buttons(cursor_x, cursor_y, ms.buttons);
 
         // --- Обработка нажатия ПКМ (Контекстное меню) ---
         int right_click_started = right_pressed && !(prev_buttons & 2);
@@ -329,6 +437,7 @@ int main(void) {
             }
             last_cursor = now_ms;
             cursor_pending = 0;
+            const uint64_t tc0 = rdtsc_now();
             // Переехал только курсор: возвращаем на место то, что было под ним,
             // рисуем в новой точке и выводим лишь затронутые строки.
             int oy0, oy1;
@@ -343,6 +452,8 @@ int main(void) {
                 if (oy1 > y1) y1 = oy1;
             }
             gfx_present_rows(y0, y1);
+            s_n_cur++;
+            s_t_cur += rdtsc_now() - tc0;
             redraw_next = wserver_poll(4);
             continue;
         }
@@ -360,6 +471,7 @@ int main(void) {
         // их клиентские области и выводим только эти строки. Обои, шапки и
         // панель не трогаем — на окне во весь экран это половина работы кадра.
         int fy0, fy1;
+        const uint64_t tf0 = rdtsc_now();
         if (!need_redraw && !g_menu_open && !g_power_menu_open && !g_ctx_menu.active &&
             g_active_popup == POPUP_NONE) {
             int oy0, oy1;
@@ -378,6 +490,8 @@ int main(void) {
                     if (ys[i][1] > y1) y1 = ys[i][1];
                 }
                 if (y1 > y0) gfx_present_rows(y0, y1);
+                s_n_fast++;
+                s_t_fast += rdtsc_now() - tf0;
                 redraw_next = wserver_poll(4);
                 continue;
             }
@@ -402,6 +516,8 @@ int main(void) {
         gfx_draw_cursor(cursor_x, cursor_y, window_cursor_at(cursor_x, cursor_y));
 
         gfx_present();
+        s_n_full++;
+        s_t_full += rdtsc_now() - tf0;
         redraw_next = wserver_poll(4);
     }
 

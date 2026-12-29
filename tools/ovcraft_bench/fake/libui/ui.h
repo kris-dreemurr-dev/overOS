@@ -16,3 +16,10 @@ static inline void ui_frame(ui_win_t* w, int x, int y, int ww, int hh, uint32_t 
 static inline void ui_text(ui_win_t*, int, int, const char*, uint32_t) {}
 static inline int ui_text_width(const char* s) { int n = 0; while (*s++) n += 8; return n; }
 static inline void ui_itoa(int v, char* o) { char t[16]; int n = 0; bool neg = v < 0; if (neg) v = -v; do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v); int k = 0; if (neg) o[k++] = '-'; while (n) o[k++] = t[--n]; o[k] = 0; }
+static inline void ui_text_center(ui_win_t*, int, int, int, const char*, uint32_t) {}
+// Виджеты меню игры: на стенде нажимать некому
+#define UI_SLIDER_IDLE     0
+#define UI_SLIDER_DRAGGING 1
+#define UI_RELEASED        2
+static inline int ui_button(ui_win_t*, int, int, int, int, const char*) { return 0; }
+static inline int ui_slider(ui_win_t*, int, int, int, int*, int, int) { return UI_SLIDER_IDLE; }

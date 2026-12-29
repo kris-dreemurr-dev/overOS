@@ -21,6 +21,8 @@ typedef struct {
     int  turbo_on;         // турбо разрешено
     int  governor;         // CPU_GOV_*
     int  has_eist, has_hwp, has_turbo_bit, has_aperf;
+    int  has_inv_tsc;      // инвариантный TSC: тикает на номинальной частоте
+    int  simd;             // включённые расширения: 1 AVX, 2 AVX2, 4 FMA (CPU_SIMD_*)
     int  is_intel, is_amd;
 } cpu_info_t;
 
@@ -30,5 +32,16 @@ int  cpu_current_mhz(void);        // измерить текущую часто
 const cpu_info_t* cpu_get(void);
 // Температура в °C: пакет, текущее ядро, TjMax. 0 — датчика нет (или не умеем)
 int  cpu_temperature(int* pkg_c, int* core_c, int* tjmax_c);
+
+// MSR, которого может не быть (#GP перехватывается): 1 — получилось
+int  cpu_msr_read(uint32_t msr, uint64_t* out);
+int  cpu_msr_write(uint32_t msr, uint64_t val);
+
+#define CPU_SIMD_AVX  1
+#define CPU_SIMD_AVX2 2
+#define CPU_SIMD_FMA  4
+
+// XCR0 для XSAVE/XRSTOR при переключении задач; 0 — AVX не включён
+extern uint32_t g_xsave_mask;
 
 #endif // CPU_H

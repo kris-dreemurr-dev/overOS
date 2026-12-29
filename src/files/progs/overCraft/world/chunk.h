@@ -21,6 +21,9 @@ struct SectionMesh {
     int cap_v = 0, cap_f = 0;
     int need_v = 0, need_f = 0;     // сколько не влезло: основной поток расширит буфер
     bool dirty = true;              // блоки менялись — сетку перестроить
+    // Номер содержимого сетки (общий счётчик, новый при каждой перестройке):
+    // по нему движок знает, что копию в памяти GPU пора обновить
+    uint32_t gen = 0;
     ov::Mesh mesh;                  // вся секция (указатели на v/f)
     // Та же сетка по направлениям граней (+X, -X, +Y, -Y, +Z, -Z): группу,
     // повёрнутую от камеры, можно не отдавать движку вовсе
@@ -36,6 +39,10 @@ struct Chunk {
     int cx = 0, cz = 0;             // координаты чанка (в чанках)
     int state = CHUNK_EMPTY;
     uint8_t blocks[cfg::WORLD_H * cfg::CHUNK * cfg::CHUNK];
+    // Свет клетки (небо << 4 | факелы, 0..15 каждый) — пишет сборщик сеток вместе
+    // с сеткой; по нему мобы, рука и предметы темнеют в пещерах и ночью
+    uint8_t light[cfg::WORLD_H * cfg::CHUNK * cfg::CHUNK];
+    bool lit = false;
     SectionMesh sec[cfg::SECTIONS];
 
     static int index(int x, int y, int z) { return (y * cfg::CHUNK + z) * cfg::CHUNK + x; }

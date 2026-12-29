@@ -2,6 +2,7 @@
 #define SCHED_H
 
 #include <stdint.h>
+#include "config.h"
 #include <stddef.h>
 #include "../fs/vfs.h"
 
@@ -19,10 +20,12 @@ typedef enum {
     TASK_ZOMBIE      // завершился, ждёт wait() от родителя
 } task_state_t;
 
+#define FPU_AREA_SIZE 1024
+
 typedef struct task {
     uint64_t        rsp;           // Смещение 0: текущий стек (для switch.asm)[cite: 16]
     uint64_t        cr3;           // Смещение 8: физ. адрес PML4 (для switch.asm)[cite: 16]
-    uint64_t        fpu;           // Смещение 16: адрес области FXSAVE (для switch.asm)
+    uint64_t        fpu;           // Смещение 16: адрес области FXSAVE/XSAVE (для switch.asm)
     uint64_t        kstack_top;    // вершина стека[cite: 16]
     uint64_t        kstack_bottom; // Физическое начало стека в RAM[cite: 16]
     uint64_t        mem_size;      // Выделенная память (в байтах)[cite: 16]
@@ -42,7 +45,7 @@ typedef struct task {
     
     // UNIX-WAY: Таблица файловых дескрипторов процесса вместо open83[64]
     file_descriptor_t* fd_table[MAX_FD];
-    char               cwd[128];
+    char               cwd[OV_PATH_MAX];
 
     // Самостоятельный процесс Ring 3 (свой ядерный стек), см. sched_spawn_process
     struct task*    parent;        // кто ждёт завершения (оболочка, запустившая программу)
@@ -54,9 +57,10 @@ typedef struct task {
     // Учётные данные (UNIX DAC): наследуются при spawn/fork, меняются через setuid/login
     int             uid;
     int             gid;
+    uint64_t        fs_base;       // IA32_FS_BASE (MSR 0xC0000100) для TLS Linux-процессов/потоков
 
     // Ожидание в TASK_SLEEPING: планировщик сам будит по времени и/или по сообщению IPC
-    char            arg[128];      // аргумент запуска (путь к файлу для notepad и т.п.), sys_get_arg
+    char            arg[OV_PATH_MAX];   // аргумент запуска (путь к файлу для notepad и т.п.), sys_get_arg
     uint32_t        wake_tick;     // timer_ticks, когда проснуться (WAIT_TIMER)
     uint8_t         wait_flags;    // WAIT_*
     volatile uint8_t ipc_pending;  // в почтовом ящике есть сообщения
@@ -70,13 +74,18 @@ typedef struct task {
     // стол берёт из .prg имя и значок программы -- для окна, панели и
     // уведомлений. Подделать нельзя: пишет его загрузчик, а не программа.
     char            exe[96];
-    uint8_t         fpu_state[512] __attribute__((aligned(16)));
+    // Состояние FPU/SSE/AVX. Формат XSAVE: первые 512 байт — те же, что у
+    // FXSAVE, дальше заголовок (64 байта) и старшие половины ymm (256 байт) —
+    // всего 832 байта при XCR0 = x87|SSE|AVX. XSAVE требует выравнивания на 64.
+    uint8_t         fpu_state[FPU_AREA_SIZE] __attribute__((aligned(64)));
 } task_t;
 
 // switch.asm читает rsp, cr3 и fpu по жёстко зашитым смещениям — проверяем их
 // на этапе компиляции, иначе новое поле тихо испортило бы переключение задач
 typedef char task_offsets_check[
     (offsetof(task_t, rsp) == 0 && offsetof(task_t, cr3) == 8 && offsetof(task_t, fpu) == 16) ? 1 : -1];
+// task_t живёт в одной странице (pmm_alloc_page)
+typedef char task_size_check[sizeof(task_t) <= 4096 ? 1 : -1];
 
 
 #define WAIT_TIMER 0x01
@@ -135,6 +144,7 @@ int sched_wait_pid(uint64_t pid, int* out_code);
 // он должен звать sched_exit_current() напрямую (себя так не "убьёшь" снаружи).
 // Возвращает 0 при успехе, -1 если такого PID нет или он уже не жив.
 int sched_send_signal(uint64_t pid, int sig);
+task_t* sched_find_task(uint64_t pid);   // NULL — нет такой (зовётся с выключенными прерываниями или под cli)
 void    sched_exit_current(int code);      // завершает текущий процесс (не возвращается)
 
 // Добавить уже заполненную задачу в кольцо планировщика (под cli)

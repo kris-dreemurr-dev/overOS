@@ -142,10 +142,21 @@ int wserver_hand_over(const char* app, const char* path) {
     return 0;
 }
 
+// Счётчик главного цикла (desktop.c, Ctrl+Alt+F11): сколько раз он
+// просыпался и сколько работал между снами в ov_recv
+uint64_t g_ws_active_tsc;
+uint32_t g_ws_wakes;
+static uint64_t s_ws_woke;
+static inline uint64_t ws_tsc(void) { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((uint64_t)hi << 32) | lo; }
+
 int wserver_poll(uint32_t wait_ms) {
     int changed = 0;
     ov_msg_t m;
+    const uint64_t t_sleep = ws_tsc();
+    if (s_ws_woke) g_ws_active_tsc += t_sleep - s_ws_woke;
     int got = ov_recv(&m, wait_ms);
+    s_ws_woke = ws_tsc();
+    g_ws_wakes++;
     while (got) {
         if (m.len >= 4) {
             uint32_t type = *(const uint32_t*)m.data;

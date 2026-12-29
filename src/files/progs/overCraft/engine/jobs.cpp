@@ -81,8 +81,21 @@ void JobPool::run(int count, JobFn fn, void* ctx) {
     // Основной закончил свою долю: ждём остальных. Сначала коротко крутимся
     // (партии в кадре короткие), потом уступаем процессор системе.
     for (int spin = 0; done_ != workers_ && spin < 20000; spin++) __asm__ volatile ("pause");
+    // Если рабочие молчат дольше 2 мс — будим их ещё раз: потерянное
+    // пробуждение (так было в ядре: игра висла намертво, ожидая рабочего,
+    // который проспал свою партию) так не вешает кадр. Лишнее пробуждение
+    // безвредно: рабочий сверяет номер партии и засыпает снова
+    static uint64_t s_tpm;
+    if (!s_tpm) s_tpm = ov_tsc_per_ms();
+    uint64_t kick = tsc() + (s_tpm ? s_tpm * 2 : 4000000);
     uint32_t d;
-    while ((d = done_) != workers_) ov_wait_u32(&done_, d, 1);
+    while ((d = done_) != workers_) {
+        ov_wait_u32(&done_, d, 1);
+        if (tsc() > kick) {
+            ov_wake(&gen_);
+            kick = tsc() + (s_tpm ? s_tpm * 2 : 4000000);
+        }
+    }
 }
 
 } // namespace ov

@@ -17,12 +17,14 @@ typedef struct devos_api devos_api_t;
 typedef int (*driver_entry_t)(const devos_api_t* api);
 
 // Унифицированная структура информации о файле с поддержкой длинных имен
+// Раскладка — как fs_file_info_t ядра (fs/fs.h); раньше здесь было name[64],
+// и модуль читал поля со сдвигом
 typedef struct {
-    char name[64];
+    char name[32];
     uint8_t attr;
     uint32_t size;
     uint32_t cluster;
-    char clean_name[64];
+    char clean_name[256];
 } __attribute__((packed)) fs_file_info_api_t;
 
 typedef struct {
@@ -87,6 +89,48 @@ struct devos_api {
 
     // Единый вход клавиатуры для модулей
     int (*kbd_poll)(uint8_t* scancode);
+
+    // === Расширение API v2 для загружаемых драйверов (.DRV / drvman) ===
+    uint16_t (*inw)(uint16_t port);
+    void     (*outw)(uint16_t port, uint16_t val);
+    uint32_t (*inl)(uint16_t port);
+    void     (*outl)(uint16_t port, uint32_t val);
+
+    uint32_t (*pci_config_read)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset);
+    void     (*pci_config_write)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val);
+    int      (*pci_find_by_class)(uint8_t base_class, uint8_t subclass, void* out_dev);
+    void     (*pci_enable_bus_master)(const void* dev);
+
+    volatile uint32_t* timer_ticks_ptr;
+    void     (*sched_yield)(void);
+
+    void     (*fs_lock)(void);
+    void     (*fs_unlock)(void);
+    int      (*fs_list_dir_abs)(const char* path, void* out_files, int max_files);
+    int      (*fs_remove_file)(const char* path);
+
+    void*    (*pmm_alloc_pages)(uint64_t count);
+    void     (*pmm_free_page)(void* phys);
+
+    // Регистрация коллбэков драйвера в менеджере драйверов (drvman)
+    void     (*drv_register_hooks)(const char* name,
+                                   void (*poll_fn)(void),
+                                   void (*stop_fn)(void),
+                                   int  (*status_fn)(char* out, int max));
+    void     (*drv_set_net_status)(int up, uint32_t ip, uint32_t gw, const uint8_t* mac);
+    int      (*drv_request_reload)(const char* name);
+
+    // Интерфейс Intel HDA для /drivers/audio.drv (фоновый jack-poll и горячий рестарт)
+    int      (*hda_init)(void);
+    void     (*hda_stop)(void);
+    int      (*hda_get_status)(void);
+    int      (*hda_jack_poll)(void);
+    int      (*hda_get_volume)(void);
+    int      (*hda_get_target)(void);
+    int      (*hda_headphones_plugged)(void);
+
+    // Регистрация Ring-3 UDP-сокетов из /drivers/net.drv (сисколл 156)
+    void     (*drv_register_udp)(int64_t (*udp_fn)(uint64_t op, uint64_t arg1, uint64_t arg2));
 };
 
 typedef struct {

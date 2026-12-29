@@ -1,5 +1,6 @@
 #include "sched.h"
 #include "smp.h"
+#include "linux_abi.h"
 #include "../memory/pmm.h"
 #include "../memory/vmm.h"
 #include "../fs/vfs.h"
@@ -17,10 +18,17 @@ extern volatile int g_user_mode_active;
 
 extern uint32_t timer_ticks;
 extern void ipc_task_exit(int pid);
+extern void display_cursor_pid_exit(int pid);
+extern void igpu_pid_exit(int pid, uint64_t cr3);
 extern void lib_release_pid(uint64_t pid);   // слоты .ll завершившегося процесса
 
+extern uint32_t g_xsave_mask;
+
+// Чистое состояние годится обоим форматам: область FXSAVE с FCW/MXCSR по
+// умолчанию, заголовок XSAVE нулевой (XSTATE_BV = 0 — XRSTOR ставит всё в
+// начальное состояние, MXCSR берёт из образа)
 static void task_fpu_clean(task_t* t) {
-    for (int i = 0; i < 512; i++) t->fpu_state[i] = 0;
+    for (int i = 0; i < FPU_AREA_SIZE; i++) t->fpu_state[i] = 0;
     t->fpu_state[0] = 0x7F; t->fpu_state[1] = 0x03;        // FCW
     t->fpu_state[24] = 0x80; t->fpu_state[25] = 0x1F;      // MXCSR
     t->fpu = (uint64_t)t->fpu_state;
@@ -30,7 +38,11 @@ static void task_fpu_clean(task_t* t) {
 void sched_task_fpu_capture(task_t* t) {
     if (!t) return;
     t->fpu = (uint64_t)t->fpu_state;
-    __asm__ volatile("fxsave (%0)" :: "r"(t->fpu_state) : "memory");
+    for (int i = 512; i < 576; i++) t->fpu_state[i] = 0;   // заголовок XSAVE: резерв обязан быть нулём
+    if (g_xsave_mask)
+        __asm__ volatile("xsave (%0)" :: "r"(t->fpu_state), "a"(g_xsave_mask), "d"(0) : "memory");
+    else
+        __asm__ volatile("fxsave (%0)" :: "r"(t->fpu_state) : "memory");
 }
 
 static void task_init_um(task_t* t) {
@@ -50,6 +62,7 @@ static void task_init_um(task_t* t) {
     t->user_stack_top = 0; 
     t->uid = 0;                        // ядро и его потоки — root
     t->gid = 0;
+    t->fs_base = 0;
     t->cwd[0] = '/'; t->cwd[1] = '\0';
     for (int i = 0; i < MAX_FD; i++) t->fd_table[i] = NULL;
 }
@@ -198,6 +211,11 @@ void sched_yield(void) {
 
             current_task = next;
             if (next->in_user) set_tss_rsp0(next->saved_krsp);   // свой стек входа в ядро
+            if (next->fs_base != prev->fs_base) {
+                uint32_t lo = (uint32_t)(next->fs_base & 0xFFFFFFFFULL);
+                uint32_t hi = (uint32_t)(next->fs_base >> 32);
+                __asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"(lo), "d"(hi));
+            }
             if (next->cr3 && next->cr3 != prev->cr3) vmm_switch_directory((uint64_t*)next->cr3);
             switch_to(prev, next);
         }
@@ -450,8 +468,9 @@ static void user_task_entry(void) {
         "pushq $0x202\n\t"         // RFLAGS: IF = 1
         "pushq $0x1B\n\t"          // User CS
         "pushq %1\n\t"             // User RIP
+        "xor %%rdx, %%rdx\n\t"     // SysV AMD64 ABI: rdx = rtld_fini = NULL
         "iretq\n\t"
-        :: "r"(rsp), "r"(rip) : "memory");
+        :: "r"(rsp), "r"(rip) : "rdx", "memory");
     __builtin_unreachable();
 }
 
@@ -565,6 +584,16 @@ static void reparent_children(task_t* dying) {
     } while (c != task_list_head);
 }
 
+task_t* sched_find_task(uint64_t pid) {
+    if (!task_list_head) return NULL;
+    task_t* c = task_list_head;
+    do {
+        if (c->pid == pid) return c;
+        c = c->next;
+    } while (c != task_list_head);
+    return NULL;
+}
+
 int sched_send_signal(uint64_t pid, int sig) {
     uint64_t fl;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
@@ -588,7 +617,7 @@ int sched_send_signal(uint64_t pid, int sig) {
     // будим её родителя, если он спит в wait() (как и при обычном exit()).
     // Отрицательный exit_code — по аналогии с Unix WIFSIGNALED: "убит сигналом sig".
     target->exit_code = -sig;
-    if (target->is_process) { ipc_task_exit((int)target->pid); lib_release_pid(target->pid); smp_stop_space(target->cr3); }
+    if (target->is_process) { display_cursor_pid_exit((int)target->pid); igpu_pid_exit((int)target->pid, target->cr3); linux_abi_task_exit((int)target->pid); ipc_task_exit((int)target->pid); lib_release_pid(target->pid); smp_stop_space(target->cr3); }
     reparent_children(target);
     target->state = TASK_ZOMBIE;
     if (target->parent && target->parent->state == TASK_SLEEPING) target->parent->state = TASK_READY;
@@ -604,6 +633,9 @@ void sched_exit_current(int code) {
     reparent_children(me);
     me->state = TASK_ZOMBIE;
     if (me->is_process) {                              // ящик, имена, shm, .ll — сразу, не дожидаясь wait()
+        display_cursor_pid_exit((int)me->pid);
+        igpu_pid_exit((int)me->pid, me->cr3);
+        linux_abi_task_exit((int)me->pid);
         ipc_task_exit((int)me->pid);
         lib_release_pid(me->pid);
     }

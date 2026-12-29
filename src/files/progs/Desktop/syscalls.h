@@ -39,7 +39,7 @@ typedef struct {
     uint8_t  attr;          // 0x10 = папка, 0x20 = файл
     uint32_t size;          // Размер в байтах
     uint32_t cluster;       // Стартовый кластер
-    char     clean_name[64];
+    char     clean_name[256];   // полное имя, до 255 байт UTF-8 (как fs_file_info_t ядра)
 } __attribute__((packed)) sys_file_info_t;
 
 typedef struct {

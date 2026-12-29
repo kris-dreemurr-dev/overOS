@@ -2,6 +2,7 @@ bits 64
 section .text
 
 global switch_to
+extern g_xsave_mask        ; 0 — только FXSAVE; иначе маска XCR0 для XSAVE/XRSTOR (cpu.c)
 ; Прототип C: void switch_to(task_t* prev, task_t* next);
 ; Аргументы по System V ABI:
 ;   RDI = prev
@@ -9,10 +10,21 @@ global switch_to
 
 switch_to:
     ; 0. Сохраняем состояние FPU/SSE уходящей задачи (prev->fpu, смещение 16)
+    ;    С AVX — XSAVE: FXSAVE не сохраняет старшие половины ymm, и две
+    ;    программы на AVX портили бы их друг другу
     mov rax, [rdi + 16]
     test rax, rax
     jz .no_fpu_save
+    mov ecx, [rel g_xsave_mask]
+    test ecx, ecx
+    jnz .xsave
     fxsave [rax]
+    jmp .no_fpu_save
+.xsave:
+    mov r8, rax
+    mov eax, ecx
+    xor edx, edx
+    xsave [r8]
 .no_fpu_save:
 
     ; 1. Сохраняем callee-saved регистры текущей задачи на её стеке
@@ -52,7 +64,16 @@ switch_to:
     mov rax, [rsi + 16]
     test rax, rax
     jz .no_fpu_restore
+    mov ecx, [rel g_xsave_mask]
+    test ecx, ecx
+    jnz .xrstor
     fxrstor [rax]
+    jmp .no_fpu_restore
+.xrstor:
+    mov r8, rax
+    mov eax, ecx
+    xor edx, edx
+    xrstor [r8]
 .no_fpu_restore:
 
     ; 7. Переход на точку возобновления (RIP с вершины стека)

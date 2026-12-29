@@ -3,14 +3,38 @@
 #include "mount.h"
 
 extern void sched_yield(void);
+extern volatile uint32_t timer_ticks;
+#include "../kernel/sched.h"
 
 static volatile int g_fs_lock = 0;
+volatile uint32_t   g_fs_lock_since = 0;
+char                g_fs_lock_holder[24] = {0};
+char                g_fs_lock_op[16]     = {0};
+char                g_fs_lock_path[96]   = {0};
+
+static void fs_wd_set(const char* op, const char* path) {
+    int i = 0;
+    if (op) while (op[i] && i < 15) { g_fs_lock_op[i] = op[i]; i++; }
+    g_fs_lock_op[i] = '\0';
+    i = 0;
+    if (path) while (path[i] && i < 95) { g_fs_lock_path[i] = path[i]; i++; }
+    g_fs_lock_path[i] = '\0';
+}
 
 void fs_lock(void) {
     while (__sync_lock_test_and_set(&g_fs_lock, 1)) sched_yield();
+    task_t* t = sched_get_current_task();
+    int i = 0;
+    const char* nm = (t && t->name[0]) ? t->name : "kernel";
+    while (nm[i] && i < 23) { g_fs_lock_holder[i] = nm[i]; i++; }
+    g_fs_lock_holder[i] = '\0';
+    g_fs_lock_op[0] = '\0';
+    g_fs_lock_path[0] = '\0';
+    g_fs_lock_since = timer_ticks ? timer_ticks : 1;
 }
 
 void fs_unlock(void) {
+    g_fs_lock_since = 0;
     __sync_lock_release(&g_fs_lock);
 }
 
@@ -29,7 +53,7 @@ extern const char* fs_caller_cwd(void);          // ядро: tty_cwd() или t
 extern void        fs_caller_set_cwd(const char* abs_path);
 
 // Где сейчас стоит драйвер на каждом томе ("" — неизвестно)
-static char g_fat_dirs[FAT32_MAX_VOLS][128];
+static char g_fat_dirs[FAT32_MAX_VOLS][512];
 #define g_fat_dir (g_fat_dirs[0])
 
 static int fs_streq(const char* a, const char* b) {
@@ -41,7 +65,7 @@ static int fs_streq(const char* a, const char* b) {
 static void fat_goto(const char* path) {
     fat32_go_root();
     if (!path) return;
-    char comp[64];
+    char comp[FS_NAME_MAX];
     const char* p = path;
     while (*p) {
         while (*p == '/') p++;
@@ -108,7 +132,7 @@ static int in_media(const char* abs) {
 
 // Абсолютный нормализованный путь: base + name, без "." и "..", без двойных '/'
 static void fs_abs(const char* name, char* out, int max) {
-    char tmp[256];
+    char tmp[512];
     int n = 0;
     if (name[0] != '/') {
         const char* base = fs_caller_cwd();
@@ -144,7 +168,7 @@ static void fs_abs(const char* name, char* out, int max) {
 // стоит в каталоге вызывающего, имя отдаётся как есть). Иначе -- номер тома,
 // а в *path -- путь внутри него. Каталог вызывающего внутри /media, а имя
 // уводит наружу ("../../etc") -- тоже том 0, но с готовым абсолютным путём.
-static char s_route_buf[256];
+static char s_route_buf[512];
 static int fs_route(const char* name, const char** path) {
     if (!name) { *path = ""; return 0; }
     const char* cwd = fs_caller_cwd();
@@ -188,7 +212,7 @@ static int fs_create_entry(const char* path, int is_dir) {
     const char* rp;
     int vol = fs_route(path, &rp);
     if (vol != 0) {                    // на съёмный том или абсолютным путём из /media
-        char dir[256];
+        char dir[512];
         const char* leaf = split_leaf(rp, dir, sizeof(dir));
         if (!leaf[0] || (vol < 0 && in_media(rp))) return 0;   // в самом /media создавать нечего
         fs_enter(vol);
@@ -206,7 +230,7 @@ static int fs_create_entry(const char* path, int is_dir) {
         return is_dir ? fat32_make_folder(path) : fat32_touch(path);
     }
 
-    char dir[128];
+    char dir[512];
     int n = 0;
     if (path[0] != '/') {              // относительный: дописываем к каталогу вызывающего
         const char* base = fs_caller_cwd();
@@ -260,7 +284,7 @@ int fs_change_dir(const char* name) {
     int vol = fs_route(name, &rp);
     if (vol != 0) {
         // Путь уже собран целиком (s_route_buf): проверяем, что каталог есть
-        char target[128];
+        char target[512];
         int n = 0;
         while (s_route_buf[n] && n < (int)sizeof(target) - 1) { target[n] = s_route_buf[n]; n++; }
         target[n] = '\0';
@@ -280,7 +304,7 @@ int fs_change_dir(const char* name) {
     const char* base = fs_caller_cwd();
     if (!base || !base[0]) base = "/";
 
-    char next[128];
+    char next[512];
     int n = 0;
     while (base[n] && n < (int)sizeof(next) - 1) { next[n] = base[n]; n++; }
     next[n] = '\0';
@@ -303,12 +327,14 @@ int fs_change_dir(const char* name) {
 }
 
 int fs_read_file(const char* name, void* out_buffer, uint32_t max_bytes) {
+    fs_wd_set("read", name);
     const char* p; int vol = fs_route(name, &p);
     fs_enter(vol);
     return fat32_read_file(p, out_buffer, max_bytes);
 }
 
 int fs_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_write) {
+    fs_wd_set("write", name);
     const char* p; int vol = fs_route(name, &p);
     if (vol < 0 && in_media(p)) return 0;
     fs_enter(vol);
@@ -316,6 +342,7 @@ int fs_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_wri
 }
 
 int fs_remove_file(const char* name) {
+    fs_wd_set("remove", name);
     const char* p; int vol = fs_route(name, &p);
     if (vol < 0 && in_media(p)) return 0;
     if (vol > 0 && p[0] == '/' && !p[1]) return 0;               // корень тома не удаляется

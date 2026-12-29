@@ -322,11 +322,14 @@ static void scan_and_load_dir(const char* dir_path) {
             continue;
         }
 
+        // Полное имя (clean_name); не влезает во вкладку — файл пропускаем:
+        // по обрезанному имени его всё равно не открыть
+        const char* full = file_list[t].clean_name[0] ? file_list[t].clean_name : file_list[t].name;
+        if (my_strlen(full) >= (int)sizeof(tabs[0].name)) continue;
+
         int cur_tab = tab_count++;
         my_strcpy(tabs[cur_tab].dir_path, dir_path);
-        
-        // Копируем полноценное имя файла из структуры fs_file_info_api_t напрямую!
-        my_strcpy(tabs[cur_tab].name, file_list[t].name);
+        my_strcpy(tabs[cur_tab].name, full);
         tabs[cur_tab].file_type = get_file_type(tabs[cur_tab].name);
 
         // Читаем содержимое файла по его реальному имени

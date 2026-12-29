@@ -39,6 +39,128 @@ static int is_desktop_binary(const char* fn) {
     return (base[i] == '\0' && target[i] == '\0');
 }
 
+typedef struct {
+    uint8_t  e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} __attribute__((packed)) elf64_ehdr_t;
+
+typedef struct {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+} __attribute__((packed)) elf64_phdr_t;
+
+static int prg_parse_elf_at(const uint8_t* buf, int bytes, uint64_t pie_base, prg_image_t* out) {
+    const elf64_ehdr_t* eh = (const elf64_ehdr_t*)buf;
+    uint64_t stack_size = 512 * 1024;
+    if (eh->e_ident[4] != 2 || eh->e_ident[5] != 1) return -2;           // не ELF64 LE
+    if ((eh->e_type != 2 && eh->e_type != 3) || eh->e_machine != 62) return -2; // ET_EXEC / ET_DYN x86_64
+    if (eh->e_phnum == 0 || eh->e_phentsize < sizeof(elf64_phdr_t)) return -2;
+    if (eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > (uint64_t)bytes) return -2;
+
+    out->elf_interp[0] = '\0';
+    uint64_t min_v = ~0ULL, max_v = 0;
+    uint64_t dyn_vaddr = 0, dyn_size = 0;
+    uint8_t nsegs = 0;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        const elf64_phdr_t* ph = (const elf64_phdr_t*)(buf + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
+        if (ph->p_type == 3) { // PT_INTERP
+            if (ph->p_filesz > 0 && ph->p_filesz < sizeof(out->elf_interp) &&
+                ph->p_offset + ph->p_filesz <= (uint64_t)bytes) {
+                for (uint64_t k = 0; k < ph->p_filesz; k++)
+                    out->elf_interp[k] = (char)buf[ph->p_offset + k];
+                out->elf_interp[ph->p_filesz] = '\0';
+            }
+            continue;
+        }
+        if (ph->p_type == 2) { // PT_DYNAMIC
+            dyn_vaddr = ph->p_vaddr;
+            dyn_size  = ph->p_memsz ? ph->p_memsz : ph->p_filesz;
+            continue;
+        }
+        if (ph->p_type != 1) continue; // PT_LOAD
+        if (ph->p_memsz == 0) continue;
+        if (ph->p_filesz > ph->p_memsz) return -2;
+        if (ph->p_offset + ph->p_filesz > (uint64_t)bytes) return -2;
+        if (nsegs >= PRG_MAX_ELF_SEGS) return -3;
+
+        uint64_t seg_start = ph->p_vaddr & ~0xFFFULL;
+        uint64_t seg_end   = ph->p_vaddr + ph->p_memsz;
+        if (seg_end < ph->p_vaddr) return -6;
+        if (seg_start < min_v) min_v = seg_start;
+        if (seg_end > max_v)   max_v = seg_end;
+
+        out->elf_segs[nsegs].vaddr  = ph->p_vaddr;
+        out->elf_segs[nsegs].offset = ph->p_offset;
+        out->elf_segs[nsegs].filesz = ph->p_filesz;
+        out->elf_segs[nsegs].memsz  = ph->p_memsz;
+        out->elf_segs[nsegs].flags  = ph->p_flags;
+        nsegs++;
+    }
+    if (nsegs == 0 || max_v <= min_v) return -2;
+
+    uint64_t bias = 0;
+    if (eh->e_type == 3) {
+        bias = pie_base - min_v;
+        for (uint8_t s = 0; s < nsegs; s++) out->elf_segs[s].vaddr += bias;
+        min_v += bias;
+        max_v += bias;
+        if (dyn_vaddr) dyn_vaddr += bias;
+    }
+
+    uint64_t phdr_va = 0;
+    for (uint8_t s = 0; s < nsegs; s++) {
+        if (eh->e_phoff >= out->elf_segs[s].offset &&
+            eh->e_phoff < out->elf_segs[s].offset + out->elf_segs[s].filesz) {
+            phdr_va = out->elf_segs[s].vaddr + (eh->e_phoff - out->elf_segs[s].offset);
+            break;
+        }
+    }
+
+    out->is_elf         = 1;
+    out->elf_seg_count  = nsegs;
+    out->elf_bias       = bias;
+    out->elf_dyn_vaddr  = dyn_vaddr;
+    out->elf_dyn_size   = dyn_size;
+    out->elf_phdr_vaddr = phdr_va;
+    out->elf_phent      = eh->e_phentsize;
+    out->elf_phnum      = eh->e_phnum;
+    out->load_base      = min_v;
+    out->entry          = eh->e_entry + bias;
+    out->payload_offset = 0;
+    out->payload_bytes  = max_v - min_v;
+    uint64_t image_bytes = max_v - min_v;
+
+    if (image_bytes > PRG_MAX_IMAGE) return -3;
+    out->image_pages = (uint32_t)((image_bytes + 4095) / 4096);
+    if (out->image_pages == 0) out->image_pages = 1;
+    out->stack_pages = (uint32_t)((stack_size + 4095) / 4096);
+    out->stack_top   = PRG_STACK_TOP;
+
+    uint64_t image_end   = out->load_base + (uint64_t)out->image_pages * 4096;
+    uint64_t stack_floor = out->stack_top - (uint64_t)out->stack_pages * 4096 - 4096;
+    if (out->load_base < PRG_USER_MIN || image_end > stack_floor || image_end < out->load_base) return -6;
+    if (out->entry < out->load_base || out->entry >= image_end) return -7;
+    return 0;
+}
+
 int prg_parse_image(const uint8_t* buf, int bytes, prg_image_t* out) {
     if (bytes <= 0) return -1;
     const devos_prg_header_t* hdr = (const devos_prg_header_t*)buf;
@@ -46,6 +168,22 @@ int prg_parse_image(const uint8_t* buf, int bytes, prg_image_t* out) {
     uint64_t image_bytes;
 
     out->flags = 0;
+    out->is_elf = 0;
+    out->elf_seg_count = 0;
+    out->elf_bias = 0;
+    out->elf_dyn_vaddr = 0;
+    out->elf_dyn_size = 0;
+    out->elf_phdr_vaddr = 0;
+    out->elf_phent = 0;
+    out->elf_phnum = 0;
+    out->elf_interp[0] = '\0';
+
+    // --- Нативный ELF64 (ET_EXEC или ET_DYN PIE, статический или с PT_INTERP) ---
+    if (bytes >= (int)sizeof(elf64_ehdr_t) &&
+        buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
+        return prg_parse_elf_at(buf, bytes, PROG_LOAD_BASE, out);
+    }
+
     if (bytes >= (int)sizeof(devos_prg_header_t) &&
         hdr->magic[0] == 'D' && hdr->magic[1] == 'P' && hdr->magic[2] == 'R' && hdr->magic[3] == 'G') {
         out->load_base      = hdr->load_vaddr ? hdr->load_vaddr : PROG_LOAD_BASE;
@@ -141,9 +279,152 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     vmm_switch_directory(proc_pml4);
 
     uint8_t* target = (uint8_t*)img.load_base;
-    uint8_t* src = kernel_temp_buf + img.payload_offset;
-    for (uint64_t i = 0; i < img.payload_bytes; i++) target[i] = src[i];
-    for (uint64_t i = img.payload_bytes; i < (uint64_t)img.image_pages * 4096; i++) target[i] = 0;
+    uint64_t user_sp = img.stack_top;
+    uint64_t start_entry = img.entry;
+    uint64_t at_base = 0;
+
+    if (img.is_elf) {
+        uint64_t total_img = (uint64_t)img.image_pages * 4096;
+        for (uint64_t i = 0; i < total_img; i++) target[i] = 0;
+        for (uint8_t s = 0; s < img.elf_seg_count; s++) {
+            uint8_t* dst = (uint8_t*)img.elf_segs[s].vaddr;
+            uint8_t* src = kernel_temp_buf + img.elf_segs[s].offset;
+            for (uint64_t i = 0; i < img.elf_segs[s].filesz; i++) dst[i] = src[i];
+        }
+
+        // Если указан PT_INTERP (динамический ELF -> /lib64/ld-linux-x86-64.so.2):
+        // грузим интерпретатор в INTERP_LOAD_BASE, а релокациями займётся сам ld.so.
+        if (img.elf_interp[0]) {
+            __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
+            int ibytes = fs_read_file(img.elf_interp, kernel_temp_buf, sizeof(kernel_temp_buf));
+            if (ibytes <= 0)
+                ibytes = fs_read_file("/lib/ld-linux-x86-64.so.2", kernel_temp_buf, sizeof(kernel_temp_buf));
+            prg_image_t interp;
+            if (ibytes <= 0 || prg_parse_elf_at(kernel_temp_buf, ibytes, INTERP_LOAD_BASE, &interp) != 0) {
+                vmm_destroy_address_space(proc_pml4);
+                fs_unlock();
+                __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
+                *err = PROG_ENOEXEC;
+                return NULL;
+            }
+            // Мапим страницы интерпретатора в proc_pml4
+            for (uint32_t i = 0; i < interp.image_pages; i++) {
+                void* p = pmm_alloc_page();
+                if (!p || !vmm_map_page(proc_pml4, interp.load_base + (uint64_t)i * 4096,
+                                        (uint64_t)p, VMM_FLAG_USER | VMM_FLAG_WRITABLE)) {
+                    if (p) pmm_free_page(p);
+                    vmm_destroy_address_space(proc_pml4);
+                    fs_unlock();
+                    __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
+                    *err = PROG_ENOMEM;
+                    return NULL;
+                }
+            }
+            vmm_switch_directory(proc_pml4);
+            uint8_t* itgt = (uint8_t*)interp.load_base;
+            for (uint64_t i = 0; i < (uint64_t)interp.image_pages * 4096; i++) itgt[i] = 0;
+            for (uint8_t s = 0; s < interp.elf_seg_count; s++) {
+                uint8_t* dst = (uint8_t*)interp.elf_segs[s].vaddr;
+                uint8_t* src = kernel_temp_buf + interp.elf_segs[s].offset;
+                for (uint64_t i = 0; i < interp.elf_segs[s].filesz; i++) dst[i] = src[i];
+            }
+            at_base     = interp.load_base;
+            start_entry = interp.entry;
+        } else if (img.elf_bias && img.elf_dyn_vaddr && img.elf_dyn_size >= 16) {
+            // Статический PIE (без PT_INTERP): применяем R_X86_64_RELATIVE (8)
+            typedef struct { int64_t d_tag; uint64_t d_val; } elf64_dyn_t;
+            typedef struct { uint64_t r_offset; uint64_t r_info; int64_t r_addend; } elf64_rela_t;
+            const elf64_dyn_t* dyn = (const elf64_dyn_t*)img.elf_dyn_vaddr;
+            uint64_t rela_va = 0, rela_sz = 0, rela_ent = sizeof(elf64_rela_t);
+            uint64_t max_dyn = img.elf_dyn_size / sizeof(elf64_dyn_t);
+            for (uint64_t i = 0; i < max_dyn && dyn[i].d_tag != 0; i++) {
+                if (dyn[i].d_tag == 7) rela_va  = dyn[i].d_val + img.elf_bias; // DT_RELA
+                if (dyn[i].d_tag == 8) rela_sz  = dyn[i].d_val;                // DT_RELASZ
+                if (dyn[i].d_tag == 9) rela_ent = dyn[i].d_val;                // DT_RELAENT
+            }
+            if (rela_va && rela_sz && rela_ent >= sizeof(elf64_rela_t)) {
+                uint64_t img_end = img.load_base + total_img;
+                for (uint64_t off = 0; off + sizeof(elf64_rela_t) <= rela_sz; off += rela_ent) {
+                    const elf64_rela_t* r = (const elf64_rela_t*)(rela_va + off);
+                    uint32_t rtype = (uint32_t)(r->r_info & 0xFFFFFFFFULL);
+                    if (rtype == 8) { // R_X86_64_RELATIVE
+                        uint64_t loc = img.elf_bias + r->r_offset;
+                        if (loc >= img.load_base && loc + 8 <= img_end) {
+                            *(uint64_t*)loc = (uint64_t)((int64_t)img.elf_bias + r->r_addend);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Формируем начальный стек по System V AMD64 ABI (argc, argv, envp, auxv)
+        uint64_t sp = img.stack_top;
+        #define PUSH_STR(dst_ptr, s) do { \
+            const char* _p = (s); \
+            uint64_t _l = 0; while (_p[_l]) _l++; \
+            sp -= (_l + 1); \
+            for (uint64_t _k = 0; _k <= _l; _k++) ((char*)sp)[_k] = _p[_k]; \
+            (dst_ptr) = sp; \
+        } while (0)
+
+        uint64_t argv_ptrs[2];
+        int argc = 1;
+        PUSH_STR(argv_ptrs[0], filename ? filename : "elf");
+        if (arg && arg[0]) {
+            PUSH_STR(argv_ptrs[1], arg);
+            argc = 2;
+        }
+
+        static const char* const k_envs[] = {
+            "XDG_RUNTIME_DIR=/run/user/0",
+            "WAYLAND_DISPLAY=wayland-0",
+            "LD_LIBRARY_PATH=/usr/lib:/lib:/lib64",
+            "TERM=linux",
+            "HOME=/",
+            "PATH=/cmd/bin:/programs"
+        };
+        const int nenv = (int)(sizeof(k_envs) / sizeof(k_envs[0]));
+        uint64_t env_ptrs[8];
+        for (int e = 0; e < nenv; e++) PUSH_STR(env_ptrs[e], k_envs[e]);
+        #undef PUSH_STR
+
+        // 16 байт для AT_RANDOM
+        sp -= 16;
+        uint64_t rand_va = sp;
+        for (int r = 0; r < 16; r++) ((uint8_t*)rand_va)[r] = (uint8_t)(0xA5 ^ (r * 37));
+
+        sp &= ~15ULL;
+        // 1(argc) + argc + 1(NULL) + nenv + 1(NULL) + 26(13 пар auxv)
+        uint64_t nwords = 1 + (uint64_t)argc + 1 + (uint64_t)nenv + 1 + 26;
+        if (nwords & 1) sp -= 8;
+
+        uint64_t* w = (uint64_t*)(sp - nwords * 8);
+        user_sp = (uint64_t)w;
+        int idx = 0;
+        w[idx++] = (uint64_t)argc;
+        for (int a = 0; a < argc; a++) w[idx++] = argv_ptrs[a];
+        w[idx++] = 0;
+        for (int e = 0; e < nenv; e++) w[idx++] = env_ptrs[e];
+        w[idx++] = 0;
+        // auxv
+        w[idx++] = 6;  w[idx++] = 4096;               // AT_PAGESZ
+        w[idx++] = 3;  w[idx++] = img.elf_phdr_vaddr; // AT_PHDR
+        w[idx++] = 4;  w[idx++] = img.elf_phent;      // AT_PHENT
+        w[idx++] = 5;  w[idx++] = img.elf_phnum;      // AT_PHNUM
+        w[idx++] = 7;  w[idx++] = at_base;            // AT_BASE (INTERP_LOAD_BASE или 0)
+        w[idx++] = 9;  w[idx++] = img.entry;          // AT_ENTRY (точка входа основной программы)
+        w[idx++] = 11; w[idx++] = (uint64_t)uid;      // AT_UID
+        w[idx++] = 12; w[idx++] = (uint64_t)uid;      // AT_EUID
+        w[idx++] = 13; w[idx++] = (uint64_t)gid;      // AT_GID
+        w[idx++] = 14; w[idx++] = (uint64_t)gid;      // AT_EGID
+        w[idx++] = 23; w[idx++] = 0;                  // AT_SECURE
+        w[idx++] = 25; w[idx++] = rand_va;            // AT_RANDOM
+        w[idx++] = 0;  w[idx++] = 0;                  // AT_NULL
+    } else {
+        uint8_t* src = kernel_temp_buf + img.payload_offset;
+        for (uint64_t i = 0; i < img.payload_bytes; i++) target[i] = src[i];
+        for (uint64_t i = img.payload_bytes; i < (uint64_t)img.image_pages * 4096; i++) target[i] = 0;
+    }
 
     __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
     fs_unlock();
@@ -158,7 +439,7 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     for (const char* p = filename; *p; p++) if (*p == '/' || *p == '\\') base_name = p + 1;
 
     task_t* proc = sched_spawn_process(base_name, (uint64_t)proc_pml4, total_mem,
-                                       img.entry, img.stack_top, heap_start);
+                                       start_entry, user_sp, heap_start);
     if (!proc) {
         vmm_destroy_address_space(proc_pml4);
         *err = PROG_ENOMEM;

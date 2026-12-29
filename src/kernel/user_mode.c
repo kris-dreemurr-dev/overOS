@@ -21,6 +21,10 @@ _Static_assert(SMP_MAX * SMP_AP_STACK == 262144, "syscall_isr_stub: диапаз
 #include "ipc.h"
 #include "sys_loader.h"
 #include "lib_loader.h"
+#include "hwinfo.h"
+#include "linux_abi.h"
+#include "../drivers/display.h"
+#include "../drivers/igpu.h"
 extern const char* fs_caller_cwd(void);
    // каталог вызывающего: процесс или оболочка TTY
 extern int shell_kernel_builtin(const char* cmd);   // сервисные команды ядра (main.c)
@@ -281,8 +285,18 @@ static int user_args_ok(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3) {
         case 136: return a3 > 0 && a3 <= 256 && uptr_ok(a2, a3);
         case 130: return uptr_ok(a1, 128);
         case 143: return uptr_ok(a1, 24);
+        case 144: return a3 > 0 && a3 <= 0x100000 && uptr_ok(a2, a3);
+        case 145: return uptr_ok(a1, 16);
+        case 147: return a1 != 1 || uptr_ok(a2, 64 * 64 * 4);
+        case 148: return a1 == 1 ? uptr_ok(a2, sizeof(igpu_draw_t)) : a1 == 3 ? uptr_ok(a2, sizeof(igpu_stats_t)) :
+                         a1 == 4 ? uptr_ok(a2, sizeof(igpu_bo_t)) : a1 == 6 ? uptr_ok(a2, sizeof(igpu_frame_t)) :
+                         a1 == 7 ? uptr_ok(a2, sizeof(igpu_zread_t)) : 1;
         case 129: return a2 == 0 || uptr_ok(a2, a3);
         case 116: case 117: return ustr_ok(a1) && ustr_ok(a2);
+        case 155: return ustr_ok(a1) && (a2 == 0 || uptr_ok(a2, a3));
+        case 156: return (a1 == 3 || a1 == 4) ? uptr_ok(a3, 1480) :
+                         ((a1 == 11 || a1 == 12) ? uptr_ok(a3, (uint32_t)(a2 & 0xFFFFFFFFULL)) : 1);
+        case 157: return a2 > 0 && a2 <= 65536 && uptr_ok(a1, a2);
         case 97: return uptr_ok(a2, 100);
         default:
             return 1;
@@ -416,6 +430,20 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t
             extern uint8_t inb(uint16_t port);
             extern void outb(uint16_t port, uint8_t val);
 
+            // Часы CMOS читаются не чаще раза в 100 мс, между — запомненное.
+            // Композитор спрашивает время на каждом обороте цикла (сотни раз в
+            // секунду), а каждый вызов — 14 обращений к портам и ожидание
+            // UIP: в QEMU это 160 мкс на вызов (40 мс в секунду на пустом
+            // рабочем столе), на железе — по 1–2 мкс на порт
+            static uint32_t s_rtc_tick;
+            static user_rtc_time_t s_rtc;
+            static int s_rtc_ok;
+            if (s_rtc_ok && timer_ticks - s_rtc_tick < 100) {
+                user_rtc_time_t* ut = (user_rtc_time_t*)arg1;
+                *ut = s_rtc;
+                return 1;
+            }
+
             // Ждём готовности RTC (в Ring 0 inb/outb полностью легальны)
             outb(0x70, 0x0A);
             while (inb(0x71) & 0x80);
@@ -440,6 +468,9 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t
             ut->day = d;
             ut->month = mo;
             ut->year = y;
+            s_rtc = *ut;
+            s_rtc_tick = timer_ticks;
+            s_rtc_ok = 1;
             return 1;
         }
         case 9: { // sys_get_kernel_info(kernel_info_t* out)
@@ -554,9 +585,9 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t
         case 17: { // sys_mkdir(const char* path) -> int
             const char* upath = (const char*)arg1;
             if (!upath) return (uint64_t)-1;
-            char kpath[128];
+            char kpath[OV_PATH_MAX];
             int i = 0;
-            while (upath[i] && i < 127) { kpath[i] = upath[i]; i++; }
+            while (upath[i] && i < OV_PATH_MAX - 1) { kpath[i] = upath[i]; i++; }
             kpath[i] = '\0';
             if (!perm_check_parent(c_uid, c_gid, kpath, fs_caller_cwd(), PERM_W)) return (uint64_t)-1;
             int res = kernel_create_fs_entry(kpath, 1);
@@ -567,9 +598,9 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t
         case 18: { // sys_create_file(const char* path) -> int
             const char* upath = (const char*)arg1;
             if (!upath) return (uint64_t)-1;
-            char kpath[128];
+            char kpath[OV_PATH_MAX];
             int i = 0;
-            while (upath[i] && i < 127) { kpath[i] = upath[i]; i++; }
+            while (upath[i] && i < OV_PATH_MAX - 1) { kpath[i] = upath[i]; i++; }
             kpath[i] = '\0';
             if (!perm_check_parent(c_uid, c_gid, kpath, fs_caller_cwd(), PERM_W)) return (uint64_t)-1;
             int res = kernel_create_fs_entry(kpath, 0);
@@ -657,7 +688,17 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t
             if (!child) return (uint64_t)-1;
 
             // 2. Копируем базовые поля процесса и сбрасываем состояние задач
-            sched_task_fpu_capture(child);   // состояние FPU/SSE наследуется, как и регистры
+            // Состояние FPU/SSE наследуется, как и регистры — то, что было у
+            // программы на входе в сисколл (его сохранила заглушка), а не
+            // живое: к этому месту ядро могло уже затереть xmm
+            // С AVX живое состояние даёт старшие половины ymm (ядро на SSE их
+            // не трогает), а младшие 128 бит и x87 — из заглушки
+            sched_task_fpu_capture(child);
+            if (frame) {
+                const uint8_t* fx = (const uint8_t*)(((uint64_t)frame - 512) & ~15ULL);
+                for (int i = 0; i < 512; i++) child->fpu_state[i] = fx[i];
+                child->fpu_state[512] |= 3;      // XSTATE_BV: x87 и SSE берутся из образа
+            }
             child->pid = sched_alloc_pid();
             child->state = TASK_READY;
             child->parent = parent;
@@ -821,7 +862,7 @@ case 31: { // sys_execve(const char* filename, const char* args)
             // 2. СОХРАНЯЕМ АРГУМЕНТ (arg2): путь к файлу для notepad, overimages и т.д.
             // Аргумент хранится в самой задаче (раньше — одна глобальная переменная на всех:
             // два быстро открытых файла могли достаться не тем программам)
-            char new_arg[128];
+            char new_arg[OV_PATH_MAX];
             ucopy_str(new_arg, (const char*)arg2, sizeof(new_arg));
 
             // 3. Право на исполнение
@@ -854,9 +895,19 @@ case 31: { // sys_execve(const char* filename, const char* args)
             vmm_switch_directory(new_pml4);
 
             uint8_t* target = (uint8_t*)img.load_base;
-            uint8_t* src = kernel_temp_buf + img.payload_offset;
-            for (uint64_t i = 0; i < img.payload_bytes; i++) target[i] = src[i];
-            for (uint64_t i = img.payload_bytes; i < (uint64_t)img.image_pages * 4096; i++) target[i] = 0;
+            if (img.is_elf) {
+                uint64_t total_img = (uint64_t)img.image_pages * 4096;
+                for (uint64_t i = 0; i < total_img; i++) target[i] = 0;
+                for (uint8_t s = 0; s < img.elf_seg_count; s++) {
+                    uint8_t* dst = (uint8_t*)img.elf_segs[s].vaddr;
+                    uint8_t* src = kernel_temp_buf + img.elf_segs[s].offset;
+                    for (uint64_t i = 0; i < img.elf_segs[s].filesz; i++) dst[i] = src[i];
+                }
+            } else {
+                uint8_t* src = kernel_temp_buf + img.payload_offset;
+                for (uint64_t i = 0; i < img.payload_bytes; i++) target[i] = src[i];
+                for (uint64_t i = img.payload_bytes; i < (uint64_t)img.image_pages * 4096; i++) target[i] = 0;
+            }
             fs_unlock();
 
             for (int ai = 0; ai < (int)sizeof(current->arg); ai++) current->arg[ai] = new_arg[ai];
@@ -870,6 +921,7 @@ case 31: { // sys_execve(const char* filename, const char* args)
             // 8. Старое пространство заменяем новым и освобождаем его
             uint64_t old_cr3 = current->cr3;
             current->cr3 = (uint64_t)new_pml4;
+            igpu_pid_exit((int)current->pid, old_cr3);   // буферы GPU и окно GGTT — старой программы
             vmm_destroy_address_space((uint64_t*)old_cr3);
             lib_release_pid(current->pid);     // образы .ll ушли вместе со старым пространством
 
@@ -910,6 +962,17 @@ case 31: { // sys_execve(const char* filename, const char* args)
             // 11. Подменяем RIP/RSP в кадре прерывания для перехода в новую программу
             frame[15] = entry_vaddr;   // RIP
             frame[18] = stack_top;     // RSP
+            // Новая программа начинает с чистого FPU/SSE: заглушка восстановит
+            // его из своей копии (ниже кадра) вместо регистров прежней
+            {
+                uint8_t* fx = (uint8_t*)(((uint64_t)frame - 512) & ~15ULL);
+                for (int i = 0; i < 512; i++) fx[i] = 0;
+                fx[0] = 0x7F; fx[1] = 0x03;        // FCW
+                fx[24] = 0x80; fx[25] = 0x1F;      // MXCSR
+                // Старшие половины ymm прежней программы FXRSTOR не тронет
+                extern uint32_t g_xsave_mask;
+                if (g_xsave_mask & 4) __asm__ volatile("vzeroupper" ::: "memory");
+            }
 
             return 0;
         }
@@ -941,12 +1004,10 @@ case 31: { // sys_execve(const char* filename, const char* args)
             acpi_power_off();
             return 0;
         }
-
         case 60: { // sys_get_net_info(sys_net_info_t* info)
             if (!arg1) return (uint64_t)-1;
             __asm__ volatile ("sti");
-            extern int net_get_status_info(void* out_buf);
-            int res = net_get_status_info((void*)arg1);
+            int res = drvman_get_net_info((void*)arg1);
             __asm__ volatile ("cli");
             return (uint64_t)res;
         }
@@ -1116,6 +1177,90 @@ case 31: { // sys_execve(const char* filename, const char* args)
             uint8_t* d = (uint8_t*)arg1;
             for (int i = 0; i < 24; i++) d[i] = ((uint8_t*)o)[i];
             return (uint64_t)ok;
+        }
+        case 144: { // sys_hwinfo(what, buf, size): SMBIOS, PCI, энергия и датчики (overInfo)
+            if (!arg2) return (uint64_t)-1;
+            return (uint64_t)(int64_t)hwinfo_query((int)arg1, (void*)arg2, (uint32_t)arg3, caller && caller->uid == 0);
+        }
+        case 145: { // sys_display_info(out): кто меняет режим, пределы, текущий
+            uint16_t* o = (uint16_t*)arg1;
+            uint16_t mw, mh, pw, ph;
+            display_limits(&mw, &mh, &pw, &ph);
+            o[0] = (uint16_t)display_kind();
+            o[1] = mw; o[2] = mh; o[3] = pw; o[4] = ph;
+            o[5] = screen_width; o[6] = screen_height; o[7] = 0;
+            return 0;
+        }
+        case 146: { // sys_display_set(w, h): сменить разрешение на лету (root)
+            if (!caller || caller->uid != 0) return (uint64_t)-4;
+            extern int display_apply(int w, int h);
+            return (uint64_t)(int64_t)display_apply((int)arg1, (int)arg2);
+        }
+        case 147: { // sys_hwcursor(op, a, b): 0 — есть ли, 1 — картинка 64x64 + горячая точка (b = x | y<<8), 2 — показать/скрыть
+            if (arg1 == 0) return (uint64_t)display_cursor_available();
+            if (!caller || caller->uid != 0) return (uint64_t)-4;   // курсор — дело композитора (root)
+            if (arg1 == 1) return (uint64_t)(int64_t)display_cursor_set_image((const uint32_t*)arg2, (int)(arg3 & 0xFF), (int)((arg3 >> 8) & 0xFF), (int)caller->pid, caller->tty_id);
+            if (arg1 == 2) { display_cursor_show(arg2 != 0); return 0; }
+            return (uint64_t)-1;
+        }
+        case 148: { // sys_gpu(op, a, b): 0 — есть ли 3D на GPU, 1 — нарисовать (igpu_draw_t), 2 — ждать метку, 3 — загрузка
+            if (arg1 == 0) return (uint64_t)igpu_available();
+            if (arg1 == 2) return (uint64_t)igpu_user_wait((uint32_t)arg2, (int)arg3, caller ? (int)caller->pid : -1);
+            if (arg1 == 3) {                                       // загрузка GPU — для диспетчера задач
+                igpu_stats_t st;
+                igpu_stats(&st);
+                wm_copy((void*)arg2, &st, sizeof st);
+                return 0;
+            }
+            if (arg1 == 1) {
+                igpu_draw_t d;
+                wm_copy(&d, (const void*)arg2, sizeof d);
+                int r = igpu_user_draw(&d, caller ? (int)caller->pid : -1);
+                igpu_draw_t* out = (igpu_draw_t*)arg2;              // ответы — обратно программе
+                out->gpu_us = d.gpu_us;
+                out->map_us = d.map_us;
+                out->gt_mhz = d.gt_mhz;
+                out->fence = d.fence;
+                return (uint64_t)(int64_t)r;
+            }
+            if (!caller) return (uint64_t)-1;
+            if (arg1 == 4) {                                       // буфер в памяти GPU (igpu_bo_t)
+                igpu_bo_t b;
+                wm_copy(&b, (const void*)arg2, sizeof b);
+                int r = igpu_bo_create(&b, (int)caller->pid, caller->cr3);
+                if (r == 0) {
+                    wm_copy((void*)arg2, &b, sizeof b);
+                    caller->mem_size += (b.size + 4095) & ~4095ULL;
+                }
+                return (uint64_t)(int64_t)r;
+            }
+            if (arg1 == 5) {                                       // освободить буфер GPU
+                int64_t r = igpu_bo_destroy((uint32_t)arg2, (int)caller->pid, caller->cr3);
+                if (r > 0) { caller->mem_size = caller->mem_size > (uint64_t)r ? caller->mem_size - (uint64_t)r : 0; r = 0; }
+                return (uint64_t)r;
+            }
+            if (arg1 == 6) {                                       // кадр с вершинным шейдером (igpu_frame_t)
+                igpu_frame_t f;
+                wm_copy(&f, (const void*)arg2, sizeof f);
+                int r = igpu_user_frame(&f, (int)caller->pid);
+                igpu_frame_t* out = (igpu_frame_t*)arg2;
+                out->gpu_us = f.gpu_us;
+                out->map_us = f.map_us;
+                out->gt_mhz = f.gt_mhz;
+                out->fence = f.fence;
+                return (uint64_t)(int64_t)r;
+            }
+            if (arg1 == 7) {                                       // глубина кадра в память программы (igpu_zread_t)
+                igpu_zread_t z;
+                wm_copy(&z, (const void*)arg2, sizeof z);
+                int r = igpu_user_zread(&z, (int)caller->pid);
+                igpu_zread_t* out = (igpu_zread_t*)arg2;
+                out->used = z.used;
+                out->arb = z.arb;
+                out->tilectl = z.tilectl;
+                return (uint64_t)(int64_t)r;
+            }
+            return (uint64_t)-1;
         }
         case 130: { // sys_cpuinfo(out): модель, ядра, частоты, режим управления
             if (!arg1) return (uint64_t)-1;
@@ -1287,7 +1432,7 @@ case 31: { // sys_execve(const char* filename, const char* args)
 
         case 109: { // sys_spawn(path, arg, uidgid) -> pid: запуск без fork (не копирует память родителя)
             // uidgid = (uid << 32) | gid — от чьего имени; задать чужого может только root (desktop)
-            char kpath[128], karg[128];
+            char kpath[OV_PATH_MAX], karg[OV_PATH_MAX];
             ucopy_str(kpath, (const char*)arg1, sizeof(kpath));
             ucopy_str(karg, (const char*)arg2, sizeof(karg));
             int uid = c_uid, gid = c_gid;
@@ -1329,7 +1474,7 @@ case 31: { // sys_execve(const char* filename, const char* args)
         }
 
         case 114: { // sys_chdir(path) -> 0 / -1: каталог процесса (у каждого свой)
-            char kp[128], abs[128];
+            char kp[OV_PATH_MAX], abs[OV_PATH_MAX];
             ucopy_str(kp, (const char*)arg1, sizeof(kp));
             if (!caller) return (uint64_t)-1;
             perm_normalize(kp, caller->cwd, abs, sizeof(abs));
@@ -1372,7 +1517,7 @@ case 31: { // sys_execve(const char* filename, const char* args)
 
         case 117: { // sys_load_module(path, args) — только root (.sys работает в Ring 0)
             if (c_uid != UID_ROOT) return (uint64_t)-1;
-            char kp[128], ka[128];
+            char kp[OV_PATH_MAX], ka[128];
             ucopy_str(kp, (const char*)arg1, sizeof(kp));
             ucopy_str(ka, (const char*)arg2, sizeof(ka));
             return sys_load_module(kp, ka) ? 0 : (uint64_t)-1;
@@ -1387,11 +1532,40 @@ case 31: { // sys_execve(const char* filename, const char* args)
             return (uint64_t)(int64_t)shell_kernel_builtin(kl);
         }
 
+        case 155: { // sys_drvman(cmd, out_buf, out_max)
+            char kcmd[160];
+            ucopy_str(kcmd, (const char*)arg1, sizeof(kcmd));
+            char kout[1024];
+            kout[0] = '\0';
+            __asm__ volatile ("sti");
+            int r = drvman_handle_cmd(kcmd, kout, sizeof(kout));
+            __asm__ volatile ("cli");
+            if (arg2 && arg3 > 0) {
+                uint64_t n = 0;
+                while (kout[n] && n < arg3 - 1) { ((char*)arg2)[n] = kout[n]; n++; }
+                ((char*)arg2)[n] = '\0';
+            }
+            return (uint64_t)(int64_t)r;
+        }
+
+        case 156: { // sys_udp(op, arg1, arg2) -> Ring-3 UDP-сокеты через /drivers/net.drv
+            extern int64_t drv_udp_call(uint64_t op, uint64_t arg1, uint64_t arg2);
+            __asm__ volatile ("sti");
+            int64_t r = drv_udp_call(arg1, arg2, arg3);
+            __asm__ volatile ("cli");
+            return (uint64_t)r;
+        }
+
+        case 157: { // sys_klog(buf, max_len) -> чтение кольцевого буфера dmesg ядра
+            extern int klog_read(char* dst, uint32_t max_len);
+            return (uint64_t)(int64_t)klog_read((char*)arg1, (uint32_t)arg2);
+        }
+
         case 110: return caller ? caller->pid : 0;                              // sys_getpid()
 
         // ---- разделяемые библиотеки .ll (linked library): dlopen/dlsym/dlclose ----
         case 119: { // sys_lib_open(path) -> дескриптор >= 0 или LIB_E*
-            char lp[128];
+            char lp[OV_PATH_MAX];
             ucopy_str(lp, (const char*)arg1, sizeof(lp));
             return (uint64_t)(int64_t)lib_open(lp, c_uid, c_gid);
         }
@@ -1543,11 +1717,21 @@ __attribute__((naked)) static void syscall_isr_stub(void) {
 
         "mov %rax, %r12\n\t"
 
+        // Регистры SSE программы: ядро само пользуется xmm, а обёртка ov_sc
+        // их не объявляет затираемыми — компилятор программы держит в них
+        // значения через сисколл. Сохраняем здесь, ниже кадра регистров
+        // (r13 — кадр, переживает вызов); fork берёт копию отсюда же
+        // (SYSCALL_FX_AREA). r8 ниже по-прежнему указывает на кадр.
+        "mov %rsp, %r13\n\t"
+        "sub $512, %rsp\n\t"
+        "and $-16, %rsp\n\t"
+        "fxsave (%rsp)\n\t"
+
         // 5-й аргумент (SysV: r8) — указатель на начало только что сохранённого
         // блока регистров (r15 был запушен последним, значит лежит по текущему rsp).
         // Берём ДО перестановки остальных регистров под аргументы 1-4: этот mov
         // не трогает rsp, так что адрес кадра остаётся верным.
-        "mov %rsp, %r8\n\t"
+        "mov %r13, %r8\n\t"
 
         "mov %rdx, %r9\n\t"
         "mov %rax, %rdi\n\t"
@@ -1569,6 +1753,8 @@ __attribute__((naked)) static void syscall_isr_stub(void) {
         "call syscall_dispatcher\n\t"
         "3:\n\t"
 
+        "fxrstor (%rsp)\n\t"
+        "mov %r13, %rsp\n\t"
         "mov %rax, 104(%rsp)\n\t"
 
         "cmpq $0, %r12\n\t"
@@ -1644,6 +1830,89 @@ typedef struct {
 } __attribute__((packed)) tss64_t;
 
 static tss64_t kernel_tss;
+uint64_t g_kernel_rsp0 = 0;
+uint64_t g_linux_user_rsp = 0;
+
+// Обработчик инструкции x86_64 `syscall` (Linux POSIX ABI).
+// На входе CPU: RCX=user RIP, R11=user RFLAGS, IF=0 (FMASK), RSP всё ещё юзерский.
+__attribute__((naked)) static void linux_syscall_entry(void) {
+    __asm__ volatile (
+        "movq %rsp, g_linux_user_rsp(%rip)\n\t"
+        "movq g_kernel_rsp0(%rip), %rsp\n\t"
+
+        // Строим стандартный кадр iretq (User SS=0x23, RSP, RFLAGS, CS=0x1B, RIP)
+        "pushq $0x23\n\t"
+        "pushq g_linux_user_rsp(%rip)\n\t"
+        "pushq %r11\n\t"
+        "pushq $0x1B\n\t"
+        "pushq %rcx\n\t"
+
+        "push %rbp\n\t"
+        "push %rax\n\t"
+        "push %rbx\n\t"
+        "push %rcx\n\t"
+        "push %rdx\n\t"
+        "push %rsi\n\t"
+        "push %rdi\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "push %r10\n\t"
+        "push %r11\n\t"
+        "push %r12\n\t"
+        "push %r13\n\t"
+        "push %r14\n\t"
+        "push %r15\n\t"
+
+        "mov %rsp, %r13\n\t"
+        "sub $512, %rsp\n\t"
+        "and $-16, %rsp\n\t"
+        "fxsave (%rsp)\n\t"
+
+        "mov %r13, %rdi\n\t"
+        "call linux_syscall_dispatch\n\t"
+
+        "fxrstor (%rsp)\n\t"
+        "mov %r13, %rsp\n\t"
+        "mov %rax, 104(%rsp)\n\t"
+
+        "pop %r15\n\t"
+        "pop %r14\n\t"
+        "pop %r13\n\t"
+        "pop %r12\n\t"
+        "pop %r11\n\t"
+        "pop %r10\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %rdi\n\t"
+        "pop %rsi\n\t"
+        "pop %rdx\n\t"
+        "pop %rcx\n\t"
+        "pop %rbx\n\t"
+        "pop %rax\n\t"
+        "pop %rbp\n\t"
+        "iretq\n\t"
+    );
+}
+
+static void init_linux_syscall_msr(void) {
+    // Включаем EFER.SCE (бит 0 в MSR 0xC0000080)
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080U));
+    lo |= 1U;
+    __asm__ volatile("wrmsr" :: "c"(0xC0000080U), "a"(lo), "d"(hi));
+
+    // STAR (0xC0000081): bits [47:32] = 0x08 (Kernel CS=0x08, SS=0x10)
+    __asm__ volatile("wrmsr" :: "c"(0xC0000081U), "a"(0U), "d"(0x00000008U));
+
+    // LSTAR (0xC0000082): точка входа linux_syscall_entry
+    uint64_t entry = (uint64_t)(uintptr_t)linux_syscall_entry;
+    __asm__ volatile("wrmsr" :: "c"(0xC0000082U),
+                     "a"((uint32_t)(entry & 0xFFFFFFFFULL)),
+                     "d"((uint32_t)(entry >> 32)));
+
+    // FMASK (0xC0000084): сбрасываем IF (0x200) и DF (0x400) на входе в syscall
+    __asm__ volatile("wrmsr" :: "c"(0xC0000084U), "a"(0x00000600U), "d"(0U));
+}
 
 extern void timer_isr_asm(void); // Обработчик таймера PIT/IRQ0 (interrupts.asm) — нужен ниже для idt64[32]
 
@@ -1702,6 +1971,7 @@ void init_user_mode(void) {
     // Вершина проверенного статического стека ядра
     uint64_t stack_base = (uint64_t)((uintptr_t)kernel_interrupt_stack);
     kernel_tss.rsp0 = stack_base + sizeof(kernel_interrupt_stack);
+    g_kernel_rsp0 = kernel_tss.rsp0;
     kernel_tss.iomap_base = sizeof(kernel_tss);
 
     gdt_tss_desc_t* tss_desc = (gdt_tss_desc_t*)gdt64_tss;
@@ -1781,6 +2051,8 @@ void init_user_mode(void) {
 
     __asm__ volatile("lidt %0" : : "m"(idtr64));
 
+    init_linux_syscall_msr();
+
     g_user_mode_active = 0;
 }
 
@@ -1802,11 +2074,15 @@ void idt_set_gate(int vec, void (*handler)(void), int dpl) {
 
 // Вершина стека ядра для входа из Ring 3: у каждой задачи свой (sched_yield переставляет при переключении)
 void set_tss_rsp0(uint64_t rsp0) {
-    if (rsp0) kernel_tss.rsp0 = rsp0;
+    if (rsp0) {
+        kernel_tss.rsp0 = rsp0;
+        g_kernel_rsp0 = rsp0;
+    }
 }
 
 void reset_tss_to_default(void) {
     kernel_tss.rsp0 = (uint64_t)kernel_interrupt_stack + sizeof(kernel_interrupt_stack);
+    g_kernel_rsp0 = kernel_tss.rsp0;
 }
 
 __attribute__((naked)) int run_in_user_mode(void (*entry_point)(void), void* user_stack_top) {

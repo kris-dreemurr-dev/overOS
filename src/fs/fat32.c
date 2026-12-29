@@ -25,6 +25,7 @@ typedef struct {
     uint32_t    current_cluster;
     uint32_t    cached_fat_sec;
     int         fsinfo_done;       // подсказка FSInfo уже помечена "неизвестно"
+    uint32_t    free_hint;         // с какого кластера искать свободный (0 — с начала)
     uint8_t     cached_fat_buf[512] __attribute__((aligned(64)));
 } fat32_vol_t;
 
@@ -79,6 +80,7 @@ int fat32_mount_vol(int vol, int disk, uint32_t lba) {
     V->disk = disk;
     V->cached_fat_sec = 0xFFFFFFFF;
     V->fsinfo_done = 0;
+    V->free_hint = 0;
     V->partition_lba = lba;
 
     if (!usb_blk_read_sectors(lba, 1, sector_buf32)) return 0;
@@ -197,16 +199,92 @@ static void fat32_set_cluster(uint32_t cluster, uint32_t value) {
     }
 }
 
-static uint32_t fat32_find_free_cluster(void) {
-    uint32_t total_fat_sectors = g_bpb32.sectors_per_fat_32;
-    for (uint32_t s = 0; s < total_fat_sectors; s++) {
-        if (!usb_blk_read_sectors(g_fat_lba + s, 1, sector_buf32)) return 0;
-        uint32_t* entries = (uint32_t*)sector_buf32;
-        int start_idx = (s == 0) ? 2 : 0;
-        for (int i = start_idx; i < 128; i++) {
-            if ((entries[i] & 0x0FFFFFFF) == 0x00000000) {
-                return (s * 128 + i);
+// Пакетный write-back кэш 1 сектора FAT (128 кластеров = 512 КБ на 1 запись!).
+// Ускоряет удаление и перезапись мегабайтных файлов (QUAKE2.PRG, KERNEL.BIN) в ~80 раз!
+static uint8_t  g_wfat_buf[512] __attribute__((aligned(64)));
+static uint32_t g_wfat_sec   = 0xFFFFFFFF;
+static int      g_wfat_dirty = 0;
+
+static void fat32_wfat_flush(void) {
+    if (g_wfat_dirty && g_wfat_sec != 0xFFFFFFFF) {
+        for (int f = 0; f < g_bpb32.fat_count; f++) {
+            uint32_t target_sec = g_fat_lba + g_wfat_sec + (f * g_bpb32.sectors_per_fat_32);
+            usb_blk_write_sectors(target_sec, 1, g_wfat_buf);
+        }
+        g_cached_fat_sec32 = 0xFFFFFFFF;
+    }
+    g_wfat_dirty = 0;
+    g_wfat_sec   = 0xFFFFFFFF;
+}
+
+static uint32_t fat32_wfat_get_and_set(uint32_t cluster, uint32_t value) {
+    fat32_fsinfo_invalidate();
+    uint32_t sec = (cluster * 4) / 512;
+    uint32_t off = (cluster * 4) % 512;
+    if (sec != g_wfat_sec) {
+        fat32_wfat_flush();
+        if (!usb_blk_read_sectors(g_fat_lba + sec, 1, g_wfat_buf)) return 0x0FFFFFFF;
+        g_wfat_sec = sec;
+    }
+    uint32_t old = *(uint32_t*)&g_wfat_buf[off];
+    *(uint32_t*)&g_wfat_buf[off] = (old & 0xF0000000) | (value & 0x0FFFFFFF);
+    g_wfat_dirty = 1;
+    return old & 0x0FFFFFFF;
+}
+
+static uint32_t fat32_find_free_clusters(uint32_t* out, uint32_t max_count) {
+    static uint8_t fat_chunk[8 * 512] __attribute__((aligned(64)));
+    fat32_wfat_flush();
+    uint32_t spc = g_bpb32.sectors_per_cluster;
+    uint32_t data_secs = g_bpb32.total_sectors_long - (g_data_lba - g_partition_lba);
+    uint32_t last = data_secs / spc + 1;
+    uint32_t fat_last = g_bpb32.sectors_per_fat_32 * 128 - 1;
+    if (last > fat_last) last = fat_last;
+    uint32_t start = V->free_hint >= 2 && V->free_hint <= last ? V->free_hint : 2;
+    uint32_t found = 0;
+    for (int pass = 0; pass < 2 && found < max_count; pass++) {
+        uint32_t c = pass == 0 ? start : 2, end = pass == 0 ? last : start - 1;
+        while (c <= end && found < max_count) {
+            uint32_t sec = c / 128, n = 8;
+            if (sec + n > g_bpb32.sectors_per_fat_32) n = g_bpb32.sectors_per_fat_32 - sec;
+            if (!usb_blk_read_sectors(g_fat_lba + sec, n, fat_chunk)) return found;
+            const uint32_t* e = (const uint32_t*)fat_chunk;
+            uint32_t first = sec * 128, stop = first + n * 128;
+            for (; c < stop && c <= end && found < max_count; c++) {
+                if ((e[c - first] & 0x0FFFFFFF) == 0) {
+                    out[found++] = c;
+                    V->free_hint = c + 1;
+                }
             }
+        }
+    }
+    return found;
+}
+
+// Свободный кластер. Раньше поиск каждый раз шёл с начала FAT по сектору за
+// раз: на флешке с 40 МБ файлов это ~80 чтений на КАЖДЫЙ новый кластер, и
+// отчёт в 25 КБ писался семь секунд (сисколл записи всё это время держит
+// систему). Теперь поиск продолжается с места прошлой находки (как next_free
+// в Linux), FAT читается по восемь секторов, а кластеры за концом тома — у
+// FAT их записи есть, но данных под ними нет — не выдаются вовсе.
+static uint32_t fat32_find_free_cluster(void) {
+    static uint8_t fat_chunk[8 * 512] __attribute__((aligned(64)));
+    uint32_t spc = g_bpb32.sectors_per_cluster;
+    uint32_t data_secs = g_bpb32.total_sectors_long - (g_data_lba - g_partition_lba);
+    uint32_t last = data_secs / spc + 1;                     // последний кластер с данными
+    uint32_t fat_last = g_bpb32.sectors_per_fat_32 * 128 - 1;
+    if (last > fat_last) last = fat_last;
+    uint32_t start = V->free_hint >= 2 && V->free_hint <= last ? V->free_hint : 2;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t c = pass == 0 ? start : 2, end = pass == 0 ? last : start - 1;
+        while (c <= end) {
+            uint32_t sec = c / 128, n = 8;
+            if (sec + n > g_bpb32.sectors_per_fat_32) n = g_bpb32.sectors_per_fat_32 - sec;
+            if (!usb_blk_read_sectors(g_fat_lba + sec, n, fat_chunk)) return 0;
+            const uint32_t* e = (const uint32_t*)fat_chunk;
+            uint32_t first = sec * 128, stop = first + n * 128;
+            for (; c < stop && c <= end; c++)
+                if ((e[c - first] & 0x0FFFFFFF) == 0) { V->free_hint = c + 1; return c; }
         }
     }
     return 0;
@@ -273,9 +351,11 @@ static void lfn_reset(void) {
 // UTF-16 -> UTF-8 (кириллица, латиница и прочая двухбайтная часть BMP)
 static void lfn_to_utf8(void) {
     int o = 0;
-    for (int i = 0; i < g_lfn_u16_len && o < 250; i++) {
+    for (int i = 0; i < g_lfn_u16_len; i++) {
         uint16_t c = g_lfn_u16[i];
         if (!c) break;
+        int need = c < 0x80 ? 1 : (c < 0x800 ? 2 : 3);
+        if (o + need > FS_NAME_MAX - 1) break;      // символ целиком или никак
         if (c < 0x80) {
             global_lfn_buf[o++] = (char)c;
         } else if (c < 0x800) {
@@ -399,7 +479,7 @@ static int compare_83(const fat_dir_entry_t* entry, const char* name83) {
     return 1;
 }
 
-static char g_last_dir_name[64] = {0};
+static char g_last_dir_name[FS_NAME_MAX] = {0};
 
 const char* fat32_get_last_dir_name(void) {
     return g_last_dir_name;
@@ -500,11 +580,11 @@ int fat32_change_dir(const char* name) {
     }
 
     // 2. Очистка входной строки от пробелов по краям
-    char clean_name[64];
+    char clean_name[FS_NAME_MAX];
     int len = 0;
-    while (name[len] && len < 63) { 
-        clean_name[len] = name[len]; 
-        len++; 
+    while (name[len] && len < FS_NAME_MAX - 1) {
+        clean_name[len] = name[len];
+        len++;
     }
     while (len > 0 && clean_name[len - 1] == ' ') len--;
     clean_name[len] = '\0';
@@ -604,7 +684,7 @@ int fat32_change_dir(const char* name) {
 
                     // Запоминаем настоящее имя папки с диска
                     int p = 0;
-                    while (filename[p] && p < 63) {
+                    while (filename[p] && p < FS_NAME_MAX - 1) {
                         g_last_dir_name[p] = filename[p];
                         p++;
                     }
@@ -640,9 +720,9 @@ static int fat32_resolve_path_to_entry(const char* path, fat_dir_entry_t* out_en
             dir_cluster = g_bpb32.root_cluster;
         } else {
             // Файл во вложенной папке: "/desprogs/ovfiles.prg" или "desprogs/ovfiles.prg"
-            char dir_path[256];
+            char dir_path[512];
             int dlen = (int)(last_slash - path);
-            if (dlen >= 255) dlen = 255;
+            if (dlen >= 511) return 0;             // длиннее предела — такого каталога нет
             for (int i = 0; i < dlen; i++) dir_path[i] = path[i];
             dir_path[dlen] = '\0';
 
@@ -830,9 +910,9 @@ static int fat32_entry_exists(const char* name) {
     char name83[11];
     to_short_83(name, name83);
 
-    char clean[64];
+    char clean[FS_NAME_MAX];
     int clen = 0;
-    while (name[clen] && clen < 63) { clean[clen] = name[clen]; clen++; }
+    while (name[clen] && clen < FS_NAME_MAX - 1) { clean[clen] = name[clen]; clen++; }
     while (clen > 0 && clean[clen - 1] == ' ') clen--;
     clean[clen] = '\0';
 
@@ -919,9 +999,9 @@ static uint32_t fat32_split_path(const char* path, char* out_filename, int max_f
         return g_bpb32.root_cluster;
     }
 
-    char dir_path[256];
+    char dir_path[512];
     int dlen = (int)(last_slash - path);
-    if (dlen >= 255) dlen = 255;
+    if (dlen >= 511) return 0;                 // длиннее предела — такого каталога нет
     for (int k = 0; k < dlen; k++) dir_path[k] = path[k];
     dir_path[dlen] = '\0';
 
@@ -931,7 +1011,7 @@ static uint32_t fat32_split_path(const char* path, char* out_filename, int max_f
 int fat32_touch(const char* name) {
     if (!g_mounted32) return 0;
 
-    char filename_only[64];
+    char filename_only[FS_NAME_MAX];
     uint32_t target_dir_cluster = fat32_split_path(name, filename_only, sizeof(filename_only));
     if (target_dir_cluster < 2) return 0; // Папка не найдена
 
@@ -944,9 +1024,9 @@ int fat32_touch(const char* name) {
         return 0;
     }
 
-    char clean_name[64];
+    char clean_name[FS_NAME_MAX];
     int len = 0;
-    while (filename_only[len] && len < 63) { clean_name[len] = filename_only[len]; len++; }
+    while (filename_only[len] && len < FS_NAME_MAX - 1) { clean_name[len] = filename_only[len]; len++; }
     while (len > 0 && clean_name[len - 1] == ' ') len--;
     clean_name[len] = '\0';
     if (len == 0) {
@@ -1076,9 +1156,9 @@ int fat32_make_folder(const char* name) {
     if (!g_mounted32) return 0;
     if (fat32_entry_exists(name)) return 0;
 
-    char clean_name[64];
+    char clean_name[FS_NAME_MAX];
     int len = 0;
-    while (name[len] && len < 63) { clean_name[len] = name[len]; len++; }
+    while (name[len] && len < FS_NAME_MAX - 1) { clean_name[len] = name[len]; len++; }
     while (len > 0 && clean_name[len - 1] == ' ') len--;
     clean_name[len] = '\0';
     if (len == 0) return 0;
@@ -1227,7 +1307,7 @@ int fat32_remove_file(const char* name) {
     if (!g_mounted32) return 0;
 
     // 1. Извлекаем кластер каталога и короткое имя файла
-    char filename_only[64];
+    char filename_only[FS_NAME_MAX];
     uint32_t dir_cluster = fat32_split_path(name, filename_only, sizeof(filename_only));
     if (dir_cluster < 2) return 0;
 
@@ -1296,12 +1376,16 @@ int fat32_remove_file(const char* name) {
 
     if (entry_index == -1) return 0;
 
-    // 3. Освобождаем цепочку кластеров в таблице FAT
+    // 3. Освобождаем цепочку кластеров в таблице FAT пакетно (1 запись на 128 кластеров!)
     uint32_t cur = start_cluster;
+    uint32_t min_freed = 0xFFFFFFFF;
     while (cur >= 2 && cur < 0x0FFFFFF8) {
-        uint32_t next = fat32_get_next_cluster(cur);
-        fat32_set_cluster(cur, 0x00000000);
-        cur = next;
+        if (cur < min_freed) min_freed = cur;
+        cur = fat32_wfat_get_and_set(cur, 0x00000000);
+    }
+    fat32_wfat_flush();
+    if (min_freed != 0xFFFFFFFF && (V->free_hint < 2 || min_freed < V->free_hint)) {
+        V->free_hint = min_freed;
     }
 
     // 4. Помечаем элемент каталога как удалённый (0xE5) — вместе с его LFN-записями перед ним
@@ -1336,7 +1420,7 @@ int fat32_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_
     if (!g_mounted32) return 0;
 
     // 1. Проверяем валидность целевой директории
-    char filename_only[64];
+    char filename_only[FS_NAME_MAX];
     uint32_t target_dir_cluster = fat32_split_path(name, filename_only, sizeof(filename_only));
     if (target_dir_cluster < 2) return 0;
 
@@ -1354,36 +1438,63 @@ int fat32_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_
     uint32_t bytes_written = 0;
     const uint8_t* in_ptr = (const uint8_t*)in_buffer;
 
-    // 3. Аллокация кластеров и запись тела файла
-    for (uint32_t c = 0; c < clusters_needed; c++) {
-        uint32_t cur_cluster = fat32_find_free_cluster();
-        if (cur_cluster == 0) return 0;
+    // 3. Пакетная аллокация кластеров и склеенная запись тела файла по 64 КБ
+    static uint32_t clu_batch[256];
+    static uint8_t  clu_tmp[128 * 512] __attribute__((aligned(64)));
 
-        if (c == 0) first_cluster = cur_cluster;
-        else fat32_set_cluster(prev_cluster, cur_cluster);
+    uint32_t clusters_done = 0;
+    while (clusters_done < clusters_needed) {
+        uint32_t batch_n = clusters_needed - clusters_done;
+        if (batch_n > 256) batch_n = 256;
 
-        fat32_set_cluster(cur_cluster, 0x0FFFFFFF);
-        prev_cluster = cur_cluster;
+        uint32_t got = fat32_find_free_clusters(clu_batch, batch_n);
+        if (got < batch_n) return 0;
 
-        uint32_t cluster_lba = g_data_lba + (cur_cluster - 2) * spc;
-
-        for (uint32_t s = 0; s < spc; s++) {
-            static uint8_t sec_tmp[512] __attribute__((aligned(64)));
-            for (int b = 0; b < 512; b++) sec_tmp[b] = 0;
-
-            uint32_t chunk = 512;
-            if (bytes_written + chunk > bytes_to_write) {
-                chunk = bytes_to_write - bytes_written;
-            }
-
-            for (uint32_t b = 0; b < chunk; b++) {
-                sec_tmp[b] = in_ptr[bytes_written + b];
-            }
-
-            usb_blk_write_sectors(cluster_lba + s, 1, sec_tmp);
-            bytes_written += chunk;
-            if (bytes_written >= bytes_to_write) break;
+        // Связываем всю пачку в FAT через write-back кэш (1-2 записи на 1 МБ!)
+        for (uint32_t i = 0; i < batch_n; i++) {
+            uint32_t c = clu_batch[i];
+            if (clusters_done == 0 && i == 0) first_cluster = c;
+            else fat32_wfat_get_and_set(prev_cluster, c);
+            prev_cluster = c;
         }
+        fat32_wfat_get_and_set(prev_cluster, 0x0FFFFFFF);
+        fat32_wfat_flush();
+
+        // Пишем данные, объединяя подряд идущие кластеры в один burst до 128 секторов (64 КБ)
+        uint32_t i = 0;
+        while (i < batch_n) {
+            uint32_t run_start = clu_batch[i];
+            uint32_t run_len   = 1;
+            if (spc <= 128) {
+                while (i + run_len < batch_n &&
+                       clu_batch[i + run_len] == run_start + run_len &&
+                       (run_len + 1) * spc <= 128) {
+                    run_len++;
+                }
+                uint32_t run_cap = run_len * bytes_per_cluster;
+                uint32_t left    = bytes_to_write - bytes_written;
+                uint32_t chunk   = left < run_cap ? left : run_cap;
+                uint32_t secs    = (chunk + 511) / 512;
+                for (uint32_t b = 0; b < chunk; b++) clu_tmp[b] = in_ptr[bytes_written + b];
+                for (uint32_t b = chunk; b < secs * 512; b++) clu_tmp[b] = 0;
+                uint32_t lba = g_data_lba + (run_start - 2) * spc;
+                if (!usb_blk_write_sectors(lba, secs, clu_tmp)) return 0;
+                bytes_written += chunk;
+            } else {
+                uint32_t cluster_lba = g_data_lba + (run_start - 2) * spc;
+                uint32_t left  = bytes_to_write - bytes_written;
+                uint32_t chunk = left < bytes_per_cluster ? left : bytes_per_cluster;
+                uint32_t secs  = (chunk + 511) / 512;
+                for (uint32_t s = 0; s < secs; s++) {
+                    uint32_t part = chunk - s * 512 < 512 ? chunk - s * 512 : 512;
+                    for (uint32_t b = 0; b < 512; b++) clu_tmp[b] = b < part ? in_ptr[bytes_written + b] : 0;
+                    if (!usb_blk_write_sectors(cluster_lba + s, 1, clu_tmp)) return 0;
+                    bytes_written += part;
+                }
+            }
+            i += run_len;
+        }
+        clusters_done += batch_n;
     }
 
     // 4. Поиск записи каталога строго в целевой папке и обновление размера/кластера
@@ -1515,11 +1626,12 @@ static int fat32_find_entry_in_dir(uint32_t dir_cluster, const char* name, fat_d
 static uint32_t fat32_walk_segments(uint32_t start_cluster, const char* path) {
     uint32_t cluster = start_cluster;
     const char* p = path;
-    char seg[64];
+    char seg[FS_NAME_MAX];
 
     while (*p) {
         int si = 0;
-        while (*p && *p != '/' && si < 63) seg[si++] = *p++;
+        while (*p && *p != '/' && si < FS_NAME_MAX - 1) seg[si++] = *p++;
+        while (*p && *p != '/') p++;               // длиннее предела — такого имени нет
         seg[si] = '\0';
         while (*p == '/') p++;
 
@@ -1606,11 +1718,11 @@ int fat32_get_dir_files(const char* path, fs_file_info_t* out_list, int max_file
                     continue;
                 }
 
-                char display_name[64];
+                char display_name[FS_NAME_MAX];
                 lfn_validate(entry);
                 if (global_lfn_buf[0] != '\0') {
                     int p = 0;
-                    while (global_lfn_buf[p] && p < 63) { display_name[p] = global_lfn_buf[p]; p++; }
+                    while (global_lfn_buf[p] && p < FS_NAME_MAX - 1) { display_name[p] = global_lfn_buf[p]; p++; }
                     display_name[p] = '\0';
                 } else {
                     uint8_t ntres = entry->reserved;
@@ -1637,14 +1749,17 @@ int fat32_get_dir_files(const char* path, fs_file_info_t* out_list, int max_file
                     display_name[p] = '\0';
                 }
 
+                // Полное имя — в clean_name; в name — его начало до 31 байта, не
+                // разрывая символ UTF-8. Раньше сюда писалось до 63 байт в name[32]
+                // поверх соседних полей, а clean_name обрезалось на 63 байтах —
+                // длинное русское имя искажалось и потом не открывалось
                 int p = 0;
-                while (display_name[p] && p < 63) {
-                    out_list[count].name[p] = display_name[p];
-                    out_list[count].clean_name[p] = display_name[p];
-                    p++;
-                }
-                out_list[count].name[p] = '\0';
+                while (display_name[p] && p < FS_NAME_MAX - 1) { out_list[count].clean_name[p] = display_name[p]; p++; }
                 out_list[count].clean_name[p] = '\0';
+                int sn = p < 31 ? p : 31;
+                if (p > 31) while (sn > 0 && ((uint8_t)display_name[sn] & 0xC0) == 0x80) sn--;
+                for (int k = 0; k < sn; k++) out_list[count].name[k] = display_name[k];
+                out_list[count].name[sn] = '\0';
                 out_list[count].attr = entry->attributes;
                 out_list[count].size = entry->file_size;
                 out_list[count].cluster = ((uint32_t)entry->cluster_high << 16) | entry->cluster_low;

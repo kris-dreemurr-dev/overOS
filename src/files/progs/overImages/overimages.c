@@ -33,7 +33,7 @@ static const uint16_t icon_image[16] = {
 static uint8_t  s_file_data[1024 * 1024 * 8];   // сам файл
 static uint32_t s_argb[PX_MAX];                 // распакованное изображение
 static uint8_t  s_scratch[PX_MAX * 5];          // рабочий буфер декодера PNG
-static char     s_filepath[128] = "/sys/logo.bmp";
+static char     s_filepath[512] = "/sys/logo.bmp";
 
 static int  s_img_w = 0, s_img_h = 0;
 static int  s_img_loaded = 0;
@@ -199,7 +199,7 @@ static void draw_canvas(ui_win_t* w, int fit) {
 
 int main(void) {
     if (libgfx_bind() < 0 || libui_bind() < 0) ov_exit(1);   // разборщики и тулкит из /lib
-    char arg[128];
+    char arg[512];
     if (ov_get_arg(arg, sizeof(arg)) > 0 && arg[0]) ov_strlcpy(s_filepath, arg, sizeof(s_filepath));
     load_image(s_filepath);
 

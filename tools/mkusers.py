@@ -55,7 +55,7 @@ write("shadow",
 write("modules",
       "# Модули ядра overOS: по одному имени в строке, ищутся в /utils\n"
       "# Строки с # -- комментарии. Пример:\n"
-      "#stress.sys\n")
+      "#cloak.sys\n")
 
 write("locale.conf", "LANG=ru_RU.UTF-8\n")
 write("timezone", "Europe/Moscow\n")

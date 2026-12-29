@@ -261,10 +261,8 @@ def pig():
     return img
 
 
-def porkchop():
-    # Предмет: силуэт на прозрачном фоне (альфа 0/255 — «вырез» в движке)
-    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
-    shape = [
+def porkchop_shape():
+    return [
         "................",
         "......####......",
         "....##rrrr##....",
@@ -282,12 +280,474 @@ def porkchop():
         "................",
         "................",
     ]
+
+
+def porkchop():
+    # Предмет: силуэт на прозрачном фоне (альфа 0/255 — «вырез» в движке)
+    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    shape = porkchop_shape()
     col = {"#": (90, 30, 30), "r": (226, 110, 110), "R": (190, 70, 74), "f": (246, 220, 206)}
     for y, row in enumerate(shape):
         for x, ch in enumerate(row):
             if ch in col:
                 img.putpixel((x, y), shade(col[ch], 0.92 + h(x, y, 51) * 0.16) + (255,))
     return img
+
+
+# --------------------------------------------------------------------------
+# Верстак и инструменты. Предметы — силуэты 16x16 по строкам (как свинина):
+# '#' — тёмный контур, 'h' — палка (рукоять), 'm' — материал головы
+# (доски или камень), 'M' — блик на нём
+
+def crafting_top():
+    # Доски с решёткой 3x3 посередине (тёмные полосы), края светлее
+    img = planks()
+    for y in range(N):
+        for x in range(N):
+            c = img.getpixel((x, y))
+            if x in (0, 15) or y in (0, 15):
+                c = shade((150, 112, 66), 0.9 + h(x, y, 71) * 0.15)
+            elif 3 <= x <= 12 and 3 <= y <= 12 and (x in (3, 6, 9, 12) or y in (3, 6, 9, 12)):
+                c = shade((92, 64, 36), 0.9 + h(x, y, 72) * 0.2)
+            img.putpixel((x, y), c)
+    return img
+
+
+def crafting_side():
+    # Доски, сверху — кромка столешницы, на боку — пила и молоток
+    img = planks()
+    for x in range(N):
+        for y in range(3):
+            img.putpixel((x, y), shade((120, 88, 52), 0.85 + h(x, y, 73) * 0.2))
+        img.putpixel((x, 3), (70, 50, 28))
+    saw = [(3, 6), (4, 6), (5, 6), (6, 6), (7, 6), (3, 7), (4, 7), (5, 7), (6, 7), (7, 7), (3, 8), (5, 8), (7, 8)]
+    for (x, y) in saw:
+        img.putpixel((x, y), (190, 190, 196) if y < 8 else (140, 140, 146))
+    img.putpixel((8, 6), (96, 66, 34)); img.putpixel((9, 6), (96, 66, 34))
+    for y in range(6, 13):
+        img.putpixel((12, y), (96, 66, 34))                  # ручка молотка
+    for x in range(10, 15):
+        img.putpixel((x, 6), (110, 110, 116)); img.putpixel((x, 7), (150, 150, 156))
+    return img
+
+
+def item_from(shape, col, seed):
+    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    for y, row in enumerate(shape):
+        for x, ch in enumerate(row):
+            if ch in col:
+                img.putpixel((x, y), shade(col[ch], 0.92 + h(x, y, seed) * 0.16) + (255,))
+    return img
+
+
+STICK_COL = (124, 88, 46)
+WOOD_HEAD = (176, 136, 82)
+STONE_HEAD = (132, 132, 132)
+
+SHAPE_STICK = [
+    "................", "................", "................", ".............#..",
+    "............#h#.", "...........#h#..", "..........#h#...", ".........#h#....",
+    "........#h#.....", ".......#h#......", "......#h#.......", ".....#h#........",
+    "....#h#.........", "....##..........", "................", "................",
+]
+SHAPE_PICKAXE = [
+    "................", "....#######.....", "...#mmmMMmm#....", "....###mmmmm#...",
+    ".......##hmmm#..", "......#hh##mm#..", ".....#hh#..#m#..", "....#hh#....#m#.",
+    "...#hh#.....#m#.", "..#hh#.......#..", ".#hh#...........", "#hh#............",
+    "#h#.............", ".#..............", "................", "................",
+]
+def axe_shape():
+    # Рукоять — по диагонали снизу-слева вверх-вправо, лезвие — полоса вдоль
+    # её верхней части с одной стороны, кромка прямая и параллельна рукояти
+    # (так топор не спутать с лопатой). Контур — вокруг всего залитого
+    import math
+    x0, y0, x1, y1 = 1.5, 14.0, 12.5, 3.0              # между центрами пикселей: рукоять в 2 пикселя
+    L = math.hypot(x1 - x0, y1 - y0)
+    dx, dy = (x1 - x0) / L, (y1 - y0) / L
+    nx, ny = dy, -dx                                     # к верхнему левому углу
+    nx, ny = -abs(nx), -abs(ny)
+    grid = [["." for _ in range(16)] for _ in range(16)]
+    for y in range(16):
+        for x in range(16):
+            px, py = x + 0.5 - x0, y + 0.5 - y0
+            t, u = px * dx + py * dy, px * nx + py * ny
+            blade_t = L * 0.50 <= t <= L * 0.97 - max(0.0, u - 1.3) * 0.3
+            if -0.7 <= u <= 0.7 and -0.5 <= t <= L + 0.3:
+                grid[y][x] = "h"
+            elif 0.7 < u <= 1.42 and blade_t:
+                grid[y][x] = "#"                             # шов между рукоятью и лезвием
+            elif 1.42 < u <= 5.0 and blade_t:
+                grid[y][x] = "M" if u > 4.1 else "m"
+    out = [row[:] for row in grid]
+    for y in range(16):
+        for x in range(16):
+            if grid[y][x] != ".":
+                continue
+            for ax, ay in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                if 0 <= x + ax < 16 and 0 <= y + ay < 16 and grid[y + ay][x + ax] != ".":
+                    out[y][x] = "#"
+    return ["".join(r) for r in out]
+
+
+SHAPE_AXE = axe_shape()
+SHAPE_SHOVEL = [
+    "................", "..........###...", ".........#mMm#..", "........#mmMmm#.",
+    "........#mmmmm#.", ".........#mmm#..", "........#hh##...", ".......#hh#.....",
+    "......#hh#......", ".....#hh#.......", "....#hh#........", "...#hh#.........",
+    "..#hh#..........", "..##............", "................", "................",
+]
+SHAPE_SWORD = [
+    "................", "............###.", "...........#mM#.", "..........#mM#..",
+    ".........#mM#...", "........#mM#....", ".......#mM#.....", "......#mM#......",
+    "..##.#mM#.......", "..#m#mM#........", "...#mm#.........", "...#hh#.........",
+    "..#hh##m#.......", ".#hh#..##.......", ".##.............", "................",
+]
+
+
+def tool(shape, head, seed):
+    hi = shade(head, 1.25)
+    return item_from(shape, {"#": (40, 30, 20), "h": STICK_COL, "m": head, "M": hi}, seed)
+
+
+NEW_ITEMS = {
+    "items/stick": lambda: item_from(SHAPE_STICK, {"#": (52, 36, 18), "h": STICK_COL}, 81),
+    "items/wood_pickaxe": lambda: tool(SHAPE_PICKAXE, WOOD_HEAD, 82),
+    "items/wood_axe": lambda: tool(SHAPE_AXE, WOOD_HEAD, 83),
+    "items/wood_shovel": lambda: tool(SHAPE_SHOVEL, WOOD_HEAD, 84),
+    "items/wood_sword": lambda: tool(SHAPE_SWORD, WOOD_HEAD, 85),
+    "items/stone_pickaxe": lambda: tool(SHAPE_PICKAXE, STONE_HEAD, 86),
+    "items/stone_axe": lambda: tool(SHAPE_AXE, STONE_HEAD, 87),
+    "items/stone_shovel": lambda: tool(SHAPE_SHOVEL, STONE_HEAD, 88),
+    "items/stone_sword": lambda: tool(SHAPE_SWORD, STONE_HEAD, 89),
+}
+
+
+# --------------------------------------------------------------------------
+# Факел, руда, печь, дверь; уголь, свинина, плоть; развёртка зомби
+
+def torch():
+    # Палка — столбцы 7..8, строки 6..15; пламя — строки 6..7 (фигура блока
+    # берёт ровно эти пиксели), остальное прозрачно: значок и предмет в руке
+    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    for y in range(6, 16):
+        for x in (7, 8):
+            c = shade((124, 88, 46), 0.85 + h(x, y, 101) * 0.25) if y >= 8 else ((255, 236, 120) if y == 7 else (255, 196, 60))
+            img.putpixel((x, y), c + (255,))
+    for (x, y, c) in ((7, 5, (255, 250, 200)), (8, 5, (255, 220, 110)), (6, 6, (240, 140, 40)), (9, 6, (240, 140, 40))):
+        img.putpixel((x, y), c + (255,))
+    return img
+
+
+def coal_ore():
+    img = noise_tex((125, 125, 125), 0.28, 14, (0.05, (100, 100, 100)))
+    for k in range(7):
+        cx, cy = int(h(k, 1, 103) * 13) + 1, int(h(k, 2, 103) * 13) + 1
+        for (dx, dy) in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            if h(k, dx + dy * 2, 104) > 0.25:
+                img.putpixel((cx + dx, cy + dy), shade((34, 34, 34), 0.8 + h(cx + dx, cy + dy, 105) * 0.4))
+    return img
+
+
+def furnace_side():
+    return noise_tex((118, 118, 118), 0.2, 106, (0.04, (96, 96, 96)))
+
+
+def furnace_top():
+    img = furnace_side()
+    for x in range(N):
+        for y in (0, 15):
+            img.putpixel((x, y), (90, 90, 90))
+    return img
+
+
+def furnace_front(lit):
+    img = furnace_side()
+    for x in range(N):
+        img.putpixel((x, 0), (90, 90, 90)); img.putpixel((x, 15), (90, 90, 90))
+    for y in range(8, 14):                                   # топка
+        for x in range(3, 13):
+            if lit:
+                c = (255, 200, 60) if y > 10 or h(x, y, 107) > 0.55 else (220, 90, 20)
+            else:
+                c = (24, 24, 24)
+            img.putpixel((x, y), c)
+    for x in range(2, 14):
+        img.putpixel((x, 7), (70, 70, 70)); img.putpixel((x, 14), (70, 70, 70))
+    for y in range(2, 5):                                    # решётка сверху
+        for x in range(4, 12, 2):
+            img.putpixel((x, y), (60, 60, 60))
+    return img
+
+
+def door(upper):
+    img = Image.new("RGB", (N, N))
+    for y in range(N):
+        for x in range(N):
+            frame = x in (0, 15) or (y == 0 and upper) or (y == 15 and not upper) or y in (7, 8)
+            k = 0.72 if frame else 0.9 + h(x // 3, y, 108 + upper) * 0.2
+            img.putpixel((x, y), shade((150, 112, 66), k))
+    if upper:                                                # окошко
+        for y in (2, 3, 4, 5):
+            for x in (3, 4, 5, 6, 9, 10, 11, 12):
+                img.putpixel((x, y), (40, 30, 22))
+    else:
+        img.putpixel((12, 2), (70, 70, 70)); img.putpixel((13, 2), (70, 70, 70))   # ручка
+    return img
+
+
+SHAPE_LUMP = [
+    "................", "................", "......####......", "....##cccc##....",
+    "...#cccCccccc#..", "..#ccCCcccccc#..", "..#cccccccCcc#..", ".#ccccccccccc#..",
+    ".#cccccCcccccc#.", ".#ccccccccccc#..", "..#cccccccccc#..", "...##cccccc##...",
+    ".....######.....", "................", "................", "................",
+]
+SHAPE_DOOR_ITEM = [
+    "................", ".....######.....", ".....#wwww#.....", ".....#wddw#.....",
+    ".....#wddw#.....", ".....#wwww#.....", ".....#wwww#.....", ".....######.....",
+    ".....#wwww#.....", ".....#wwww#.....", ".....#wwwk#.....", ".....#wwww#.....",
+    ".....#wwww#.....", ".....#wwww#.....", ".....######.....", "................",
+]
+SHAPE_FLESH = [
+    "................", "................", ".....##.........", "....#rr##.......",
+    "...#rrGrr##.....", "...#rGGrrrr#....", "....#rrrGrrr#...", ".....#rrrrGr#...",
+    "......#rrrrr#...", ".......##rr#....", ".........##.....", "................",
+    "................", "................", "................", "................",
+]
+
+
+def zombie():
+    # Стив с зелёной кожей и бирюзовой рубашкой; глаза — чёрные провалы
+    global SKIN, HAIR, SHIRT, PANTS, SHOES
+    saved = (SKIN, HAIR, SHIRT, PANTS, SHOES)
+    SKIN, HAIR, SHIRT, PANTS, SHOES = (90, 140, 70), (60, 98, 48), (0, 150, 150), (60, 50, 140), (70, 70, 70)
+    img = steve()
+    SKIN, HAIR, SHIRT, PANTS, SHOES = saved
+    for x in (9, 10, 13, 14):                                # глаза на лице (голова с (8, 8))
+        img.putpixel((x, 12), (20, 30, 20, 255))
+    return img
+
+
+NEW_ITEMS.update({
+    "torch": torch,
+    "coal_ore": coal_ore,
+    "furnace_side": furnace_side,
+    "furnace_top": furnace_top,
+    "furnace_front": lambda: furnace_front(False),
+    "furnace_front_lit": lambda: furnace_front(True),
+    "door_lower": lambda: door(0),
+    "door_upper": lambda: door(1),
+    "items/coal": lambda: item_from(SHAPE_LUMP, {"#": (16, 16, 16), "c": (44, 44, 48), "C": (90, 90, 96)}, 110),
+    "items/charcoal": lambda: item_from(SHAPE_LUMP, {"#": (20, 14, 10), "c": (58, 46, 36), "C": (104, 88, 70)}, 111),
+    "items/door": lambda: item_from(SHAPE_DOOR_ITEM, {"#": (70, 50, 28), "w": (160, 120, 72), "d": (60, 44, 30), "k": (90, 90, 90)}, 112),
+    "items/cooked_porkchop": lambda: item_from(porkchop_shape(), {"#": (70, 34, 18), "r": (176, 104, 56), "R": (140, 70, 36), "f": (226, 196, 140)}, 113),
+    "items/rotten_flesh": lambda: item_from(SHAPE_FLESH, {"#": (60, 30, 20), "r": (150, 80, 60), "G": (110, 140, 60)}, 114),
+    "entities/zombie": zombie,
+})
+
+
+# --------------------------------------------------------------------------
+# Железо, броня, глина и кирпич, яйца призыва
+
+IRON_HEAD = (216, 216, 216)
+IRON = {"#": (70, 70, 74), "m": (200, 200, 204), "M": (250, 250, 252)}
+
+SHAPE_INGOT = [
+    "................", "................", "................", "................",
+    "................", ".......#######..", ".....##MMMMMM#..", "...##MMMMMMm##..",
+    ".##mmmmmmmm#m#..", ".#mmmmmmmmm#m#..", ".#mmmmmmmmm##...", ".###########....",
+    "................", "................", "................", "................",
+]
+SHAPE_HELMET = [
+    "................", "................", "....########....", "...#MMMMMMMm#...",
+    "..#MMmmmmmmmm#..", "..#Mmmmmmmmmm#..", "..#mmm####mmm#..", "..#mm#....#mm#..",
+    "..#mm#....#mm#..", "..####....####..", "................", "................",
+    "................", "................", "................", "................",
+]
+SHAPE_CHEST = [
+    "................", "..###......###..", "..#M##....##m#..", "..#MMm####mmm#..",
+    "..#Mmmmmmmmmm#..", "...##mmmmmm##...", "....#Mmmmmmm#...", "....#Mmmmmmm#...",
+    "....#Mmmmmmm#...", "....#mmmmmmm#...", "....#########...", "................",
+    "................", "................", "................", "................",
+]
+SHAPE_LEGS = [
+    "................", "...#########....", "...#MMMMMMMm#...", "...#Mmmmmmmm#...",
+    "...#Mmm##mmm#...", "...#Mm#..#mm#...", "...#Mm#..#mm#...", "...#Mm#..#mm#...",
+    "...#Mm#..#mm#...", "...#mm#..#mm#...", "...####..####...", "................",
+    "................", "................", "................", "................",
+]
+SHAPE_BOOTS = [
+    "................", "................", "................", "..####....####..",
+    "..#MM#....#MM#..", "..#Mm#....#Mm#..", "..#Mm#....#Mm#..", "..#Mm#....#Mm#..",
+    ".#MMm#...#MMm#..", "#Mmmm#..#Mmmm#..", "######..######..", "................",
+    "................", "................", "................", "................",
+]
+
+
+def iron_ore():
+    img = noise_tex((125, 125, 125), 0.28, 14, (0.05, (100, 100, 100)))
+    for k in range(6):
+        cx, cy = int(h(k, 1, 131) * 13) + 1, int(h(k, 2, 131) * 13) + 1
+        for (dx, dy) in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            if h(k, dx + dy * 2, 132) > 0.3:
+                img.putpixel((cx + dx, cy + dy), shade((216, 175, 147), 0.8 + h(cx + dx, cy + dy, 133) * 0.35))
+    return img
+
+
+def egg(base, spot, seed):
+    # Яйцо: эллипс, у верха уже; пятна — шумом, контур темнее
+    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    def inside(x, y):
+        fy = (y + 0.5 - 8.6) / 6.4
+        rx = 4.6 * (1.0 - 0.18 * max(0.0, -fy))
+        fx = (x + 0.5 - 7.5) / rx
+        return fx * fx + fy * fy <= 1.0
+    for y in range(16):
+        for x in range(16):
+            if not inside(x, y):
+                continue
+            edge = not (inside(x - 1, y) and inside(x + 1, y) and inside(x, y - 1) and inside(x, y + 1))
+            if edge:
+                c = shade(base, 0.45)
+            elif h(x // 2, y // 2, seed) > 0.68:
+                c = spot
+            else:
+                c = shade(base, 0.9 + h(x, y, seed + 1) * 0.2 + (0.15 if x < 6 and y < 7 else 0.0))
+            img.putpixel((x, y), c + (255,))
+    return img
+
+
+NEW_ITEMS.update({
+    "iron_ore": iron_ore,
+    "clay": lambda: noise_tex((160, 166, 180), 0.12, 141),
+    "items/iron_ingot": lambda: item_from(SHAPE_INGOT, IRON, 142),
+    "items/iron_pickaxe": lambda: tool(SHAPE_PICKAXE, IRON_HEAD, 143),
+    "items/iron_axe": lambda: tool(SHAPE_AXE, IRON_HEAD, 144),
+    "items/iron_shovel": lambda: tool(SHAPE_SHOVEL, IRON_HEAD, 145),
+    "items/iron_sword": lambda: tool(SHAPE_SWORD, IRON_HEAD, 146),
+    "items/iron_helmet": lambda: item_from(SHAPE_HELMET, IRON, 147),
+    "items/iron_chestplate": lambda: item_from(SHAPE_CHEST, IRON, 148),
+    "items/iron_leggings": lambda: item_from(SHAPE_LEGS, IRON, 149),
+    "items/iron_boots": lambda: item_from(SHAPE_BOOTS, IRON, 150),
+    "items/clay_ball": lambda: item_from(SHAPE_LUMP, {"#": (80, 84, 96), "c": (160, 166, 180), "C": (196, 200, 212)}, 151),
+    "items/brick": lambda: item_from(SHAPE_INGOT, {"#": (70, 26, 18), "m": (150, 66, 46), "M": (190, 96, 70)}, 152),
+    "items/pig_egg": lambda: egg((240, 160, 156), (200, 90, 96), 153),
+    "items/zombie_egg": lambda: egg((0, 160, 160), (60, 120, 50), 154),
+})
+
+
+# --------------------------------------------------------------------------
+# Корова (бурая с белыми пятнами), кожа, говядина, кожаная броня
+
+COW = (88, 58, 40)
+
+
+def cow():
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    def patches(rect, seed):
+        x0, y0, w, hh = rect
+        for y in range(hh):
+            for x in range(w):
+                if h((x0 + x) // 3, (y0 + y) // 3, seed) > 0.62:
+                    img.putpixel((x0 + x, y0 + y), shade((236, 232, 226), 0.92 + h(x, y, seed + 1) * 0.12) + (255,))
+    f = paint_box(img, 0, 0, 8, 8, 6, COW, 161, 0.1)                   # голова
+    fr = f["front"]
+    for x in range(1, 7):                                            # морда светлая, ноздри
+        for y in range(5, 8):
+            px(img, fr, x, y, (196, 160, 140))
+    px(img, fr, 2, 6, (60, 40, 30)); px(img, fr, 5, 6, (60, 40, 30))
+    for x, c in ((1, (255, 255, 255)), (2, (20, 20, 20)), (5, (20, 20, 20)), (6, (255, 255, 255))):
+        px(img, fr, x, 2, c)
+    paint_box(img, 28, 0, 1, 3, 1, (210, 206, 196), 162, 0.05)       # рога
+    paint_box(img, 36, 0, 4, 2, 6, (226, 150, 150), 163, 0.06)       # вымя
+    f = paint_box(img, 0, 16, 4, 12, 4, COW, 164, 0.1)               # ноги
+    for side in ("front", "back", "left", "right"):
+        r = f[side]
+        patches(r, 165)
+        for x in range(r[2]):
+            for y in (10, 11):
+                px(img, r, x, y, (50, 40, 34))                       # копыта
+    f = paint_box(img, 0, 32, 12, 10, 18, COW, 166, 0.12)            # туловище
+    for side in ("top", "left", "right", "back"):
+        patches(f[side], 167)
+    return img
+
+
+SHAPE_LEATHER = [
+    "................", "................", "....##.....##...", "...#ll#####ll#..",
+    "...#lLLLLLLLl#..", "..#lLlllllllLl#.", "..#llllllllllll#", "..#llllllllllll#",
+    "...#lllllllll#..", "...#lllllllll#..", "..#llllllllll#..", "..#lll####lll#..",
+    "...###....###...", "................", "................", "................",
+]
+SHAPE_STEAK = [
+    "................", "................", "....######......", "...#rrrrrr##....",
+    "..#rrRrrrrrr#...", ".#rrrrrfrrrrr#..", ".#rrrrffrrrRr#..", ".#rRrrrfrrrrr#..",
+    "..#rrrrrrrrrr#..", "...##rrrrrrr#...", ".....###rrr#....", "........###.....",
+    "................", "................", "................", "................",
+]
+LEATHER = {"#": (60, 34, 20), "m": (150, 86, 50), "M": (190, 120, 76)}
+
+NEW_ITEMS.update({
+    "entities/cow": cow,
+    "items/leather": lambda: item_from(SHAPE_LEATHER, {"#": (60, 34, 20), "l": (150, 86, 50), "L": (186, 116, 70)}, 171),
+    "items/beef": lambda: item_from(SHAPE_STEAK, {"#": (90, 24, 24), "r": (200, 60, 56), "R": (160, 40, 40), "f": (240, 220, 210)}, 172),
+    "items/cooked_beef": lambda: item_from(SHAPE_STEAK, {"#": (52, 28, 16), "r": (120, 70, 40), "R": (92, 50, 28), "f": (200, 160, 110)}, 173),
+    "items/leather_helmet": lambda: item_from(SHAPE_HELMET, LEATHER, 174),
+    "items/leather_chestplate": lambda: item_from(SHAPE_CHEST, LEATHER, 175),
+    "items/leather_leggings": lambda: item_from(SHAPE_LEGS, LEATHER, 176),
+    "items/leather_boots": lambda: item_from(SHAPE_BOOTS, LEATHER, 177),
+    "items/cow_egg": lambda: egg((68, 50, 36), (220, 220, 220), 178),
+})
+
+
+# Броня на модели (resources/models/armor.mdl): шлем, нагрудник, рукава,
+# пояс и штаны, ботинки — по развёртке этой модели. В шлеме — прорезь для
+# лица, низ шлема прозрачен (голова внутри)
+def armor_skin(base, seed):
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    hi, lo = shade(base, 1.2), shade(base, 0.7)
+    f = paint_box(img, 0, 0, 8, 8, 8, base, seed, 0.08)              # шлем
+    fr = f["front"]
+    for y in range(2, 8):
+        for x in range(1, 7):
+            img.putpixel((fr[0] + x, fr[1] + y), (0, 0, 0, 0))
+    b = f["bottom"]
+    for y in range(b[3]):
+        for x in range(b[2]):
+            img.putpixel((b[0] + x, b[1] + y), (0, 0, 0, 0))
+    for x in range(8):
+        px(img, fr, x, 1, lo)
+    f = paint_box(img, 16, 16, 8, 12, 4, base, seed + 1, 0.08)       # нагрудник
+    for x in range(8):
+        px(img, f["front"], x, 0, hi)
+        px(img, f["front"], x, 11, lo)
+    for y in range(1, 11):
+        px(img, f["front"], 3, y, shade(base, 0.85)); px(img, f["front"], 4, y, shade(base, 0.85))
+    f = paint_box(img, 40, 16, 4, 12, 4, base, seed + 2, 0.08)       # рукава: только плечо
+    for side in ("front", "back", "left", "right"):
+        r = f[side]
+        for y in range(5, 12):
+            for x in range(r[2]):
+                img.putpixel((r[0] + x, r[1] + y), (0, 0, 0, 0))
+    b = f["bottom"]
+    for y in range(b[3]):
+        for x in range(b[2]):
+            img.putpixel((b[0] + x, b[1] + y), (0, 0, 0, 0))
+    f = paint_box(img, 16, 32, 8, 5, 4, shade(base, 0.92), seed + 3, 0.08)   # пояс
+    for x in range(8):
+        px(img, f["front"], x, 0, lo)
+    paint_box(img, 0, 32, 4, 9, 4, shade(base, 0.92), seed + 4, 0.08)        # штаны
+    f = paint_box(img, 0, 16, 4, 4, 4, shade(base, 0.85), seed + 5, 0.08)    # ботинки
+    for side in ("front", "back", "left", "right"):
+        r = f[side]
+        for x in range(r[2]):
+            px(img, r, x, 3, lo)
+    return img
+
+
+NEW_ITEMS.update({
+    "entities/iron_armor": lambda: armor_skin((206, 206, 210), 181),
+    "entities/leather_armor": lambda: armor_skin((150, 86, 50), 185),
+})
 
 
 def destroy(stage):
@@ -306,14 +766,25 @@ def destroy(stage):
     return img
 
 
-os.makedirs(OUT, exist_ok=True)
-for name, fn in TEX.items():
-    fn().save(os.path.join(OUT, name + ".png"), optimize=True)
+TEX["crafting_top"] = crafting_top
+TEX["crafting_side"] = crafting_side
+
+# Без аргументов — перерисовать всё; с аргументами — только эти картинки
+# (python3 tools/ovcraft_textures.py items/stick crafting_top ...), чтобы не
+# затереть то, что перерисовано руками
+import sys
+only = set(sys.argv[1:])
 extra = {"entities/steve": steve, "entities/pig": pig, "items/porkchop": porkchop}
+extra.update(NEW_ITEMS)
 for k in range(10):
     extra["destroy/destroy_%d" % k] = (lambda k=k: destroy(k))
-for name, fn in extra.items():
+done = 0
+os.makedirs(OUT, exist_ok=True)
+for name, fn in list(TEX.items()) + list(extra.items()):
+    if only and name not in only:
+        continue
     path = os.path.join(OUT, name + ".png")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fn().save(path, optimize=True)
-print("текстур:", len(TEX) + len(extra), "->", OUT)
+    done += 1
+print("текстур:", done, "->", OUT)

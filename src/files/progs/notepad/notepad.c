@@ -31,7 +31,7 @@ static int  s_len = 0;
 static int  s_cursor = 0;          // байтовая позиция (всегда на границе символа UTF-8)
 static int  s_scroll = 0;          // первая видимая строка
 static int  s_modified = 0;
-static char s_path[128] = "/home/notes.txt";
+static char s_path[512] = "/home/notes.txt";
 static char s_status[64] = "Готово";
 
 static void set_status(const char* s) { ov_strlcpy(s_status, s, sizeof(s_status)); }
@@ -138,7 +138,7 @@ static void handle_keys(ui_win_t* w) {
 
 int main(void) {
     if (libui_bind() < 0) ov_exit(1);     // тулкит берётся из /lib/libui.ll
-    char arg[128];
+    char arg[512];
     if (ov_get_arg(arg, sizeof(arg)) > 0 && arg[0]) {
         ov_strlcpy(s_path, arg, sizeof(s_path));
         load_file(s_path);

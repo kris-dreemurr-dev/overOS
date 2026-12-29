@@ -137,6 +137,8 @@ static inline int ext_get_kind(const char* full_path, const char* name, uint8_t 
     if (ext_ends_with_ci(name, ".ll"))    return FILE_KIND_LIBRARY;
     if (ext_ends_with_ci(name, ".prg"))
         return ext_check_prg_desktop(full_path) ? FILE_KIND_EXEC : FILE_KIND_BINARY;
+    if (ext_ends_with_ci(name, ".elf"))
+        return FILE_KIND_EXEC;
     if (ext_in(name, ext_list_image))     return FILE_KIND_IMAGE;
     if (ext_in(name, ext_list_audio))     return FILE_KIND_AUDIO;
     if (ext_in(name, ext_list_video))     return FILE_KIND_VIDEO;
@@ -249,6 +251,8 @@ static inline int ext_get_action(const char* full_path, const char* name, uint8_
 
     if (ext_ends_with_ci(name, ".prg"))
         return ext_check_prg_desktop(full_path) ? FILE_ACT_EXEC_PRG : FILE_ACT_BLOCKED;
+    if (ext_ends_with_ci(name, ".elf"))
+        return FILE_ACT_EXEC_PRG;
 
     if (ext_in(name, ext_open_image)) return FILE_ACT_IMAGE;
     if (ext_in(name, ext_open_audio)) return FILE_ACT_AUDIO;

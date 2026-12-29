@@ -41,12 +41,12 @@ struct Builder {
 };
 
 // Куб [-s, s]^3: стороны — side (верх картинки — вверх), верх и низ — свои
-ov::Mesh cube(float s, int top, int side, int bottom) {
+ov::Mesh cube(float s, int top, int side, int bottom, int front) {
     Builder b;
     b.reserve(6);
     const float a = -s, z = s;
     b.quad(Vec3(z, a, a), Vec3(a, a, a), Vec3(a, z, a), Vec3(z, z, a), 0, 0, 1, 1, 0.68f, side, Vec3(0, 0, -1));   // -Z
-    b.quad(Vec3(a, a, z), Vec3(z, a, z), Vec3(z, z, z), Vec3(a, z, z), 0, 0, 1, 1, 0.68f, side, Vec3(0, 0, 1));    // +Z
+    b.quad(Vec3(a, a, z), Vec3(z, a, z), Vec3(z, z, z), Vec3(a, z, z), 0, 0, 1, 1, 0.68f, front, Vec3(0, 0, 1));   // +Z (перёд печи)
     b.quad(Vec3(z, a, z), Vec3(z, a, a), Vec3(z, z, a), Vec3(z, z, z), 0, 0, 1, 1, 0.80f, side, Vec3(1, 0, 0));    // +X
     b.quad(Vec3(a, a, a), Vec3(a, a, z), Vec3(a, z, z), Vec3(a, z, a), 0, 0, 1, 1, 0.80f, side, Vec3(-1, 0, 0));   // -X
     b.quad(Vec3(a, z, z), Vec3(z, z, z), Vec3(z, z, a), Vec3(a, z, a), 0, 0, 1, 1, 1.00f, top, Vec3(0, 1, 0));     // +Y
@@ -92,7 +92,17 @@ ov::Mesh g_empty;
 } // namespace
 
 bool init(ov::Renderer& r, int crack_tex0) {
-    for (int i = 1; i < BLOCK_COUNT; i++) g_blocks[i] = cube(0.5f, BLOCKS[i].top, BLOCKS[i].side, BLOCKS[i].bottom);
+    for (int i = 1; i < BLOCK_COUNT; i++) {
+        const BlockInfo& bi = BLOCKS[i];
+        if (bi.shape == SHAPE_TORCH) {                      // факел в руке и на земле — плоский, как предмет
+            int w = 0, h = 0;
+            const uint32_t* px = r.texturePixels(bi.side, &w, &h);
+            if (!px) return false;
+            g_blocks[i] = extrude(px, w, h, bi.side);
+            continue;
+        }
+        g_blocks[i] = cube(0.5f, bi.top, bi.side, bi.bottom, bi.facing < 4 ? bi.front : bi.side);
+    }
     for (int i = 0; i < ITEM_COUNT; i++) {
         int w = 0, h = 0;
         const uint32_t* px = r.texturePixels(TEX_COUNT + i, &w, &h);
@@ -101,7 +111,7 @@ bool init(ov::Renderer& r, int crack_tex0) {
     }
     for (int k = 0; k < 10; k++) {
         int t = crack_tex0 + k;
-        g_cracks[k] = cube(0.5f + 0.003f, t, t, t);
+        g_cracks[k] = cube(0.5f + 0.003f, t, t, t, t);
     }
     return true;
 }

@@ -12,6 +12,8 @@ extern void sleep_ms(uint32_t ms);
 extern uint16_t  screen_width;
 extern uint16_t  screen_height;
 extern uint16_t  screen_pitch;
+extern uint16_t  screen_max_w, screen_max_h;   // загрузочный режим (kernel.c)
+extern void display_cursor_refresh(void);
 extern volatile  uint32_t* lfb;
 extern uint32_t  back_buffer[];
 extern void      keyboard_poll_handler(void);
@@ -96,7 +98,7 @@ void fs_caller_set_cwd(const char* abs_path) {
     if (!abs_path || !abs_path[0]) abs_path = "/";
     task_t* t = sched_get_current_task();
     char* dst = (t && t->is_process && t->cwd[0]) ? t->cwd : tty_cwd();
-    int max = (t && t->is_process && t->cwd[0]) ? (int)sizeof(t->cwd) : 128;
+    int max = (t && t->is_process && t->cwd[0]) ? (int)sizeof(t->cwd) : OV_PATH_MAX;
     int i = 0;
     while (abs_path[i] && i < max - 1) { dst[i] = abs_path[i]; i++; }
     dst[i] = '\0';
@@ -115,7 +117,9 @@ static void tty_shell_loop(void);
 
 // Создаёт TTY id (2..6) при первом обращении: видеобуфер, состояние терминала и задачу с оболочкой.
 static int tty_spawn(int id) {
-    size_t px_count = (size_t)screen_width * screen_height;
+    // Буферы — под загрузочный режим, а не под текущий: разрешение можно
+    // сменить на лету (display_apply), и потом вернуть большее
+    size_t px_count = (size_t)screen_max_w * screen_max_h;
     size_t fb_size  = px_count * sizeof(uint32_t);
     size_t pages    = (fb_size + 4095) / 4096;
 
@@ -129,7 +133,7 @@ static int tty_spawn(int id) {
 
     // Своё кольцо прокрутки: раньше история была одна на все TTY и мешалась.
     // Шаг строки — screen_width, ровно как индексирует scroll_screen в kernel.c.
-    size_t hist_pages = ((size_t)TTY_HIST_HEIGHT * screen_width * sizeof(uint32_t) + 4095) / 4096;
+    size_t hist_pages = ((size_t)TTY_HIST_HEIGHT * screen_max_w * sizeof(uint32_t) + 4095) / 4096;
     void* hist_phys = pmm_alloc_pages(hist_pages);
     if (!hist_phys) { pmm_free_page(phys); return -1; }
     t->history = (uint32_t*)PHYS_TO_VIRT(hist_phys);
@@ -199,6 +203,7 @@ void tty_switch(int target_id) {
 
     // Показываем экран целевого TTY
     flush_buffer();
+    display_cursor_refresh();        // аппаратный курсор рабочего стола — только на его TTY
 }
 
 // Вход в систему и оболочка живут в Ring 3 (/sys/login.prg -> /sys/sh.prg).

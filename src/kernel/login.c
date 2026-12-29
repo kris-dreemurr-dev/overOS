@@ -95,7 +95,7 @@ int login_chdir_abs(const char* path) {
     fs_lock();
     int ok = fs_dir_exists(path);
     fs_unlock();
-    if (ok) l_strcpy(tty_cwd(), path, 128);
+    if (ok) l_strcpy(tty_cwd(), path, OV_PATH_MAX);
     return ok;
 }
 

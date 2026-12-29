@@ -39,6 +39,7 @@
 #include "net_server.h"
 #include "net_sdl.h"
 #include "net_loop.h"
+#include "ov_lan_net.h"
 
 // The complete set of data for a particular tic.
 
@@ -184,6 +185,11 @@ static boolean BuildNewTic(void)
         NET_CL_SendTiccmd(&cmd, maketic);
     }
 
+#else
+    if (net_client_connected)
+    {
+        ov_lan_send_tic(maketic, &cmd);
+    }
 #endif
     ticdata[maketic % BACKUPTICS].cmds[localplayer] = cmd;
     ticdata[maketic % BACKUPTICS].ingame[localplayer] = true;
@@ -199,6 +205,14 @@ static boolean BuildNewTic(void)
 // sends out a packet
 //
 int      lasttime;
+
+static void ov_lan_store_cb(int tic, int player, const ticcmd_t *cmd)
+{
+    ticcmd_set_t *set = &ticdata[tic % BACKUPTICS];
+    set->cmds[player] = *cmd;
+    set->ingame[0] = true;
+    set->ingame[1] = g_ov_lan.peer_alive ? true : false;
+}
 
 void NetUpdate (void)
 {
@@ -219,6 +233,11 @@ void NetUpdate (void)
     NET_CL_Run();
     NET_SV_Run();
 
+#else
+    if (net_client_connected)
+    {
+        ov_lan_poll(ov_lan_store_cb, &recvtic, maketic);
+    }
 #endif
 
     // check time
@@ -437,6 +456,34 @@ void D_StartNetGame(net_gamesettings_t *settings,
     //    printf("Syncing netgames like Vanilla Doom.\n");
     //}
 #else
+    if (g_ov_lan.active)
+    {
+        if (ov_lan_handshake(settings->deathmatch, settings->skill, settings->episode, settings->map))
+        {
+            int pi;
+            net_client_connected = true;
+            settings->consoleplayer = g_ov_lan.local_player;
+            settings->num_players = g_ov_lan.num_players;
+            settings->deathmatch = g_ov_lan.deathmatch;
+            settings->skill = g_ov_lan.skill;
+            settings->episode = g_ov_lan.episode;
+            settings->map = g_ov_lan.map;
+            settings->player_classes[0] = player_class;
+            settings->player_classes[1] = player_class;
+            settings->new_sync = 0;
+            settings->extratics = 1;
+            settings->ticdup = 1;
+
+            localplayer = settings->consoleplayer;
+            for (pi = 0; pi < NET_MAXPLAYERS; ++pi)
+                local_playeringame[pi] = (pi < settings->num_players);
+
+            ticdup = 1;
+            new_sync = 0;
+            return;
+        }
+    }
+
     settings->consoleplayer = 0;
 	settings->num_players = 1;
 	settings->player_classes[0] = player_class;
@@ -462,6 +509,13 @@ boolean D_InitNetGame(net_connect_data_t *connect_data)
     I_AtExit(D_QuitNetGame, true);
 
     player_class = connect_data->player_class;
+
+#ifndef FEATURE_MULTIPLAYER
+    if (ov_lan_detect_args())
+    {
+        return true;
+    }
+#endif
 
 #ifdef FEATURE_MULTIPLAYER
 
@@ -562,6 +616,8 @@ void D_QuitNetGame (void)
 #ifdef FEATURE_MULTIPLAYER
     NET_SV_Shutdown();
     NET_CL_Disconnect();
+#else
+    ov_lan_shutdown();
 #endif
 }
 
@@ -571,7 +627,6 @@ static int GetLowTic(void)
 
     lowtic = maketic;
 
-#ifdef FEATURE_MULTIPLAYER
     if (net_client_connected)
     {
         if (drone || recvtic < lowtic)
@@ -579,7 +634,6 @@ static int GetLowTic(void)
             lowtic = recvtic;
         }
     }
-#endif
 
     return lowtic;
 }

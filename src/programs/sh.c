@@ -82,14 +82,19 @@ static void pr_size(uint32_t bytes) {
     pr(unit);
 }
 
+// Дополнить до width символов (не байт: русская буква — два байта UTF-8);
+// длинное имя — хотя бы один пробел, чтобы размер к нему не прилипал
 static void pr_pad(const char* s, int width) {
     pr(s);
-    for (int i = s_len(s); i < width; i++) pr(" ");
+    int chars = 0;
+    for (const char* c = s; *c; c++) if (((uint8_t)*c & 0xC0) != 0x80) chars++;
+    int i = chars;
+    do { pr(" "); i++; } while (i < width);
 }
 
 // ---------------------------------------------------------------- приглашение
 static void prompt(void) {
-    char cwd[128];
+    char cwd[512];
     ov_getcwd(cwd, sizeof(cwd));
     prc(g_user[0] ? g_user : "user", CON_GREEN);
     prc("@overos", CON_GREEN);
@@ -134,13 +139,16 @@ static int is_prog_name(const char* s) {
     while (s[n] && s[n] != ' ') n++;
     if (n < 5) return 0;
     const char* e = &s[n - 4];
-    return e[0] == '.' && (e[1] == 'p' || e[1] == 'P') && (e[2] == 'r' || e[2] == 'R')
-                       && (e[3] == 'g' || e[3] == 'G');
+    int is_prg = e[0] == '.' && (e[1] == 'p' || e[1] == 'P') && (e[2] == 'r' || e[2] == 'R')
+                             && (e[3] == 'g' || e[3] == 'G');
+    int is_elf = e[0] == '.' && (e[1] == 'e' || e[1] == 'E') && (e[2] == 'l' || e[2] == 'L')
+                             && (e[3] == 'f' || e[3] == 'F');
+    return is_prg || is_elf;
 }
 
 // ---------------------------------------------------------------- команды ФС
 static void cmd_ls(const char* arg) {
-    char path[128];
+    char path[512];
     if (arg && arg[0]) s_cpy(path, arg, sizeof(path));
     else ov_getcwd(path, sizeof(path));
 
@@ -409,7 +417,7 @@ static int run_line(char* line) {
     if (s_eq(cmd, "exit") || s_eq(cmd, "logout")) return 1;
     if (s_eq(cmd, "help")) { help(); return 0; }
     if (s_eq(cmd, "pwd")) {
-        char cwd[128];
+        char cwd[512];
         ov_getcwd(cwd, sizeof(cwd));
         pr(cwd); pr("\n");
         return 0;
@@ -491,6 +499,24 @@ static int run_line(char* line) {
             prc("Недостаточно памяти\n", CON_RED);
         }
         return 0;
+    }
+
+    // PATH в стиле Linux: сначала /cmd/bin/<cmd>.elf (аналог /usr/bin)
+    {
+        int plain = cmd[0] != '\0';
+        for (int i = 0; cmd[i]; i++) if (cmd[i] == '/' || cmd[i] == '.') plain = 0;
+        if (plain) {
+            char path[160];
+            s_cpy(path, "/cmd/bin/", sizeof(path));
+            int n = 0; while (path[n]) n++;
+            for (int i = 0; cmd[i] && n < (int)sizeof(path) - 5; i++) path[n++] = cmd[i];
+            path[n++] = '.'; path[n++] = 'e'; path[n++] = 'l'; path[n++] = 'f'; path[n] = '\0';
+            int fd = ov_open(path, 0);
+            if (fd >= 0) {
+                ov_close(fd);
+                if (run_program(path, arg) == 0) return 0;
+            }
+        }
     }
 
     // Остальное (модули .sys, сервисные команды) пока исполняет ядро

@@ -40,7 +40,7 @@ def get_os_version():
     return "0.0.1"
 
 def get_available_modules():
-    default_mods = ["mc", "redactor", "memedit", "stress", "gpu", "cpu", "hwinfo", "cloak"]
+    default_mods = ["mc", "redactor", "memedit", "cloak"]
     if os.path.isdir("src/modules"):
         mods = []
         for f in sorted(os.listdir("src/modules")):

@@ -36,6 +36,9 @@ void gfx_present(void);
 // Частичный вывод и программный курсор (см. gfx.c)
 void gfx_present_rows(int y0, int y1);
 void gfx_cursor_forget(void);
+int  gfx_screen_changed(void);
+void gfx_cursor_hw_recheck(void);    // аппаратный курсор появился/пропал (hwcursor on|off)
+int  gfx_cursor_is_hw(void);       // 1 — экран сменил размер (размеры уже новые)
 void gfx_cursor_restore(void);
 void gfx_cursor_rows(int* y0, int* y1);
 void gfx_blit(int x, int y, int w, int h, const uint32_t* src);

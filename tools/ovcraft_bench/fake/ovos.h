@@ -11,6 +11,16 @@ static inline int ov_wait_u32(volatile uint32_t*, uint32_t, uint32_t) { return 0
 static inline void ov_wake(volatile uint32_t*) {}
 extern uint64_t bench_tsc_per_ms;
 static inline uint64_t ov_tsc_per_ms(void) { return bench_tsc_per_ms; }
+// GPU на стенде нет: движок рисует процессором (а типы — настоящие)
+#include "common/ovgpu.h"
+// Эталонная модель GPU — gpuref.cpp (GPUREF=1), иначе GPU «нет»
+extern "C" int ov_gpu_available(void);
+extern "C" int ov_gpu_draw(ov_gpu_draw_t* d);
+extern "C" int64_t ov_gpu_wait(uint32_t fence, uint32_t ms);
+extern "C" int ov_gpu_bo_create(ov_gpu_bo_t* b);
+extern "C" int ov_gpu_bo_destroy(uint32_t handle);
+extern "C" int ov_gpu_frame(ov_gpu_frame_t* f);
+extern "C" int ov_gpu_zread(ov_gpu_zread_t* z);
 
 // Файлы — через POSIX (модели .mdl на стенде)
 #include <fcntl.h>

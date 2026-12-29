@@ -75,7 +75,19 @@ void oe_draw_ex(oe_renderer* r, const ov::Mesh* mesh, const ov::Mat4* model, int
     if (r && mesh && model) r->r.draw(mesh, *model, flags);
 }
 
+void oe_draw_lit(oe_renderer* r, const ov::Mesh* mesh, const ov::Mat4* model, int flags, float light) {
+    if (r && mesh && model) r->r.draw(mesh, *model, flags, light < 0.0f ? 0.0f : light);
+}
+
 void oe_end(oe_renderer* r) { if (r) r->r.end(); }
+
+int oe_set_gpu(oe_renderer* r, int on) { return r ? r->r.setGpu(on) : 0; }
+
+void oe_draw_static(oe_renderer* r, const ov::Mesh* parts, int n, const ov::Mat4* model, uint64_t key, uint32_t gen) {
+    if (r && parts && model && n > 0) r->r.drawStatic(parts, n, *model, key, gen);
+}
+int oe_static_gpu(const oe_renderer* r) { return r && r->r.staticGpu() ? 1 : 0; }
+void oe_depth_area(oe_renderer* r, int x0, int y0, int x1, int y1) { if (r) r->r.depthArea(x0, y0, x1, y1); }
 
 void oe_stats(const oe_renderer* r, ov::FrameStats* out) { if (r && out) *out = r->r.stats(); }
 

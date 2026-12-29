@@ -14,8 +14,7 @@ size_t strlen(const char* s);
 
 
 void sys_print(const char* str) {
-    if (!str) return;
-    ov_write(1, str, (uint32_t)strlen(str));
+    (void)str;
 }
 
 void* stderr = (void*)2;
@@ -161,7 +160,7 @@ void* memmove(void* dest, const void* src, size_t n) {
 static void* sbrk(int64_t increment) { return ov_sbrk(increment); }
 
 void* malloc(size_t size) {
-    if (size == 0 || size > 32 * 1024 * 1024) return NULL;
+    if (size == 0 || size > 64 * 1024 * 1024) return NULL;
 
     size = (size + 15) & ~15; // Выравнивание по 16 байт
     void* ptr = sbrk((int64_t)size);
@@ -672,8 +671,8 @@ void* fopen(const char* filename, const char* mode) {
         int fd = ov_open(base_name, 0); // 0 = O_RDONLY
         if (fd < 0) return NULL;
 
-        // Выделяем память под полный образ архива
-        f->capacity = 25 * 1024 * 1024; 
+        // Выделяем память под полный образ архива (до 36 МБ для Freedoom2 / DOOM II)
+        f->capacity = 36 * 1024 * 1024; 
         f->buffer = (uint8_t*)malloc(f->capacity);
         if (!f->buffer) {
             ov_close(fd);

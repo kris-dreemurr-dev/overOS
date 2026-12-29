@@ -407,6 +407,30 @@ int vmm_user_range_ok(uint64_t addr, uint64_t len) {
     return 1;
 }
 
+// Физический адрес пользовательской страницы текущего процесса (для DMA:
+// GPU пишет и читает память программы через GGTT). Страница должна быть
+// присутствующей и пользовательской на всех уровнях, при write — ещё и
+// доступной на запись. ~0 — нельзя
+uint64_t vmm_user_page_phys(uint64_t va, int write) {
+    if (va >= USER_SPACE_END) return ~0ULL;
+    const uint64_t need = VMM_FLAG_PRESENT | VMM_FLAG_USER | (write ? VMM_FLAG_WRITABLE : 0);
+    uint64_t* pml4 = vmm_current_pml4();
+    uint64_t e = pml4[PML4_INDEX(va)];
+    if ((e & need) != need) return ~0ULL;
+    uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+    e = pdpt[PDPT_INDEX(va)];
+    if ((e & need) != need) return ~0ULL;
+    if (e & 0x80) return (e & 0x000FFFFFC0000000ULL) + (va & 0x3FFFFFFFULL);
+    uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+    e = pd[PD_INDEX(va)];
+    if ((e & need) != need) return ~0ULL;
+    if (e & 0x80) return (e & 0x000FFFFFFFE00000ULL) + (va & 0x1FFFFFULL);
+    uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+    e = pt[PT_INDEX(va)];
+    if ((e & need) != need) return ~0ULL;
+    return (e & 0x000FFFFFFFFFF000ULL) + (va & 0xFFFULL);
+}
+
 int vmm_user_str_ok(uint64_t addr, uint64_t max) {
     uint64_t* pml4 = vmm_current_pml4();
     uint64_t checked_page = 1;   // невыровненное значение = "ещё не проверяли"
@@ -446,6 +470,35 @@ uint64_t vmm_unmap_page_take(uint64_t* phys_pml4, uint64_t va) {
     if ((cr3 & 0x000FFFFFFFFFF000ULL) == (uint64_t)phys_pml4) __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
     smp_flush_space((uint64_t)phys_pml4);       // у рабочих ядер эта страница ещё в TLB
     return pte & 0x000FFFFFFFFFF000ULL;
+}
+
+// Снять pages страниц с va подряд (физические страницы не освобождает) и
+// сбросить TLB рабочих ядер один раз в конце, а не на каждую страницу:
+// буфер GPU в 64 МБ — это 16 тысяч страниц. Возвращает, сколько было снято
+uint32_t vmm_unmap_range(uint64_t* phys_pml4, uint64_t va, uint32_t pages) {
+    uint64_t* pml4 = (uint64_t*)PHYS_TO_VIRT(phys_pml4);
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    const int cur = (cr3 & 0x000FFFFFFFFFF000ULL) == (uint64_t)phys_pml4;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < pages; i++) {
+        uint64_t a = va + (uint64_t)i * 4096;
+        uint64_t e = pml4[PML4_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT)) continue;
+        uint64_t* pdpt = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+        e = pdpt[PDPT_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) continue;
+        uint64_t* pd = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+        e = pd[PD_INDEX(a)];
+        if (!(e & VMM_FLAG_PRESENT) || (e & 0x80)) continue;
+        uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
+        if (!(pt[PT_INDEX(a)] & VMM_FLAG_PRESENT)) continue;
+        pt[PT_INDEX(a)] = 0;
+        if (cur) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
+        n++;
+    }
+    if (n) smp_flush_space((uint64_t)phys_pml4);   // у рабочих ядер эти страницы ещё в TLB
+    return n;
 }
 
 void vmm_unmap_page(uint64_t* phys_pml4, uint64_t va) {

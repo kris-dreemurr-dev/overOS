@@ -147,6 +147,136 @@ void hid_mouse_report(const uint8_t* r, int len) {
     push(&e);
 }
 
+// ------------------------------------------------- дескриптор отчёта мыши
+// Короткие элементы HID: префикс (размер 0/1/2/4, тип main/global/local,
+// тег) и данные. Нас интересует только то, где во входном отчёте лежат
+// кнопки (страница 9), X/Y/колесо (страница 1: 0x30/0x31/0x38) и
+// горизонтальная прокрутка (страница 0x0C, AC Pan 0x238). Всё остальное —
+// просто биты, которые надо пропустить, чтобы правильно считать смещения.
+static int32_t item_val(const uint8_t* p, int n, int sign) {
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) v |= (uint32_t)p[i] << (8 * i);
+    if (sign && n && n < 4 && (v & (1u << (8 * n - 1)))) v |= ~0u << (8 * n);
+    return (int32_t)v;
+}
+
+static int s_mice_wheel = 0;          // сколько мышей разобрано с колесом (для lsusb)
+int hid_mice_with_wheel(void) { return s_mice_wheel; }
+
+int hid_parse_mouse(const uint8_t* d, int len, hid_mouse_layout_t* o) {
+    uint8_t* z = (uint8_t*)o;
+    for (unsigned i = 0; i < sizeof *o; i++) z[i] = 0;
+    struct { uint32_t page; int32_t lmin; uint32_t size, count, id; } g = { 0, 0, 0, 0, 0 }, stack[4];
+    int sp = 0;
+    uint32_t usage[16]; int nu = 0;
+    uint32_t umin = 0, umax = 0; int have_range = 0;
+    static uint16_t off_by_id[256];
+    for (int i = 0; i < 256; i++) off_by_id[i] = 0;
+    int mouse_id = -1;                               // номер отчёта, в котором нашлись X/Y
+    int i = 0;
+    while (i < len) {
+        uint8_t b = d[i++];
+        if (b == 0xFE) {                             // длинный элемент — пропустить
+            if (i + 1 >= len) break;
+            i += 2 + d[i];
+            continue;
+        }
+        int n = b & 3; if (n == 3) n = 4;
+        if (i + n > len) break;
+        int type = (b >> 2) & 3, tag = b >> 4;
+        const uint8_t* p = d + i;
+        i += n;
+        uint32_t uv = (uint32_t)item_val(p, n, 0);
+        if (type == 1) {                             // global
+            switch (tag) {
+                case 0: g.page = uv; break;
+                case 1: g.lmin = item_val(p, n, 1); break;
+                case 7: g.size = uv; break;
+                case 8: g.id = uv & 0xFF; break;
+                case 9: g.count = uv; break;
+                case 10: if (sp < 4) { stack[sp].page = g.page; stack[sp].lmin = g.lmin; stack[sp].size = g.size;
+                                       stack[sp].count = g.count; stack[sp].id = g.id; sp++; } break;
+                case 11: if (sp > 0) { sp--; g.page = stack[sp].page; g.lmin = stack[sp].lmin; g.size = stack[sp].size;
+                                       g.count = stack[sp].count; g.id = stack[sp].id; } break;
+            }
+        } else if (type == 2) {                      // local
+            uint32_t u = n == 4 ? uv : (g.page << 16) | uv;
+            if (tag == 0 && nu < 16) usage[nu++] = u;
+            if (tag == 1) { umin = u; have_range = 1; }
+            if (tag == 2) { umax = u; have_range = 1; }
+        } else if (type == 0) {                      // main
+            if (tag == 8) {                          // Input
+                uint32_t id = g.id, off = off_by_id[id];
+                int constant = uv & 1;
+                if (!constant && g.size && g.size <= 32) {
+                    for (uint32_t k = 0; k < g.count; k++) {
+                        uint32_t u;
+                        if (k < (uint32_t)nu) u = usage[k];
+                        else if (have_range) { u = umin + k; if (u > umax) u = umax; }
+                        else u = nu ? usage[nu - 1] : 0;
+                        if (u > 0 && u < 0x10000) u |= g.page << 16;
+                        uint32_t at = off + k * g.size;
+                        int sg = g.lmin < 0;
+                        if ((u >> 16) == 9 && !o->btn_cnt && (mouse_id < 0 || (int)id == mouse_id)) {
+                            o->btn_off = (uint16_t)at;
+                            o->btn_cnt = (uint16_t)(g.count - k > 8 ? 8 : g.count - k);
+                            if (mouse_id < 0) mouse_id = (int)id;
+                        }
+                        if (u == 0x10030 && !o->x_size && (mouse_id < 0 || (int)id == mouse_id)) {
+                            o->x_off = (uint16_t)at; o->x_size = (uint8_t)g.size; o->x_sign = (uint8_t)sg; mouse_id = (int)id;
+                        }
+                        if (u == 0x10031 && !o->y_size && (int)id == mouse_id) {
+                            o->y_off = (uint16_t)at; o->y_size = (uint8_t)g.size; o->y_sign = (uint8_t)sg;
+                        }
+                        if (u == 0x10038 && !o->w_size && (int)id == mouse_id) {
+                            o->w_off = (uint16_t)at; o->w_size = (uint8_t)g.size; o->w_sign = (uint8_t)sg;
+                        }
+                        if (u == 0xC0238 && !o->pan_size && (int)id == mouse_id) {
+                            o->pan_off = (uint16_t)at; o->pan_size = (uint8_t)g.size; o->pan_sign = (uint8_t)sg;
+                        }
+                    }
+                }
+                off_by_id[id] = (uint16_t)(off + g.size * g.count);
+            }
+            nu = 0; have_range = 0; umin = umax = 0;  // локальные элементы живут до main
+        }
+    }
+    if (!o->x_size || !o->y_size) return 0;
+    o->report_id = (uint8_t)(mouse_id > 0 ? mouse_id : 0);
+    o->ok = 1;
+    if (o->w_size) s_mice_wheel++;
+    return 1;
+}
+
+static int32_t get_bits(const uint8_t* r, int len, int off, int size, int sign) {
+    if (!size || off + size > len * 8) return 0;
+    uint32_t v = 0;
+    for (int k = 0; k < size; k++) {
+        int bit = off + k;
+        if (r[bit >> 3] & (1u << (bit & 7))) v |= 1u << k;
+    }
+    if (sign && size < 32 && (v & (1u << (size - 1)))) v |= ~0u << size;
+    return (int32_t)v;
+}
+
+static int clamp16(int32_t v) { return v > 32767 ? 32767 : (v < -32768 ? -32768 : (int)v); }
+
+void hid_mouse_report_ex(const hid_mouse_layout_t* l, const uint8_t* r, int len) {
+    if (l->report_id) {
+        if (len < 1 || r[0] != l->report_id) return;    // чужой отчёт (клавиши мультимедиа и т.п.)
+        r++; len--;
+    }
+    hid_ev_t e;
+    e.kind = EV_MOUSE;
+    e.sc = 0;
+    e.buttons = (uint8_t)(get_bits(r, len, l->btn_off, l->btn_cnt > 3 ? 3 : l->btn_cnt, 0) & 7);
+    e.dx = (int16_t)clamp16(get_bits(r, len, l->x_off, l->x_size, l->x_sign));
+    e.dy = (int16_t)clamp16(get_bits(r, len, l->y_off, l->y_size, l->y_sign));
+    int32_t w = get_bits(r, len, l->w_off, l->w_size, l->w_sign);
+    e.wheel = (int8_t)(w > 127 ? 127 : (w < -127 ? -127 : w));
+    push(&e);
+}
+
 // ------------------------------------------------- точки входа ядра
 void usb_hid_tick(void) {
     xhci_hid_service();

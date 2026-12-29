@@ -53,11 +53,11 @@ const float SHADE_TOP = 1.0f, SHADE_BOTTOM = 0.5f, SHADE_FRONT = 0.82f, SHADE_SI
 // Коробка: 6 граней по 4 вершины. Углы каждой грани — bl, br, tr, tl, как их
 // видно снаружи (против часовой), и прямоугольник развёртки (u, v, w, h):
 // левый верхний угол картинки — у tl
-bool Model::add_box(const float c[3], const float s[3], int u, int v) {
+bool Model::add_box(const float c[3], const float s[3], int u, int v, float g) {
     if (nv_ + 24 > cap_) return false;
     Part& p = parts_[nparts_ - 1];
-    const float x0 = c[0] - p.pivot.x, y0 = c[1] - p.pivot.y, z0 = c[2] - p.pivot.z;
-    const float x1 = x0 + s[0], y1 = y0 + s[1], z1 = z0 + s[2];
+    const float x0 = c[0] - p.pivot.x - g, y0 = c[1] - p.pivot.y - g, z0 = c[2] - p.pivot.z - g;
+    const float x1 = x0 + s[0] + 2 * g, y1 = y0 + s[1] + 2 * g, z1 = z0 + s[2] + 2 * g;
     const int w = (int)s[0], h = (int)s[1], d = (int)s[2];
     struct F { Vec3 q[4]; int ru, rv, rw, rh; float shade; Vec3 n; };
     const F faces[6] = {
@@ -161,7 +161,9 @@ bool Model::load(const char* rel, int tex, int tex_hurt) {
             for (int i = 0; i < 3; i++) if (!read_num(q, c[i])) { err_ = "box: нужен угол"; return false; }
             for (int i = 0; i < 3; i++) if (!read_num(q, sz[i])) { err_ = "box: нужен размер"; return false; }
             if (!read_num(q, u) || !read_num(q, v)) { err_ = "box: нужно начало развёртки"; return false; }
-            if (!add_box(c, sz, (int)u, (int)v)) { err_ = "слишком много коробок"; return false; }
+            float grow = 0.0f;
+            read_num(q, grow);                              // необязательно
+            if (!add_box(c, sz, (int)u, (int)v, grow)) { err_ = "слишком много коробок"; return false; }
         } else {
             err_ = "непонятная строка";
             return false;
@@ -188,6 +190,11 @@ Mat4 Model::part_matrix(const Mat4& base, const Pose& p, int i) const {
     return base * Mat4::translate(at) * Mat4::rotateY(p.rot[i].y) * Mat4::rotateX(p.rot[i].x) * Mat4::rotateZ(p.rot[i].z);
 }
 
-void Model::draw(ov::Renderer& r, const Mat4& base, const Pose& p, bool hurt) const {
-    for (int i = 0; i < nparts_; i++) r.draw(hurt ? parts_[i].mesh_hurt : parts_[i].mesh, part_matrix(base, p, i));
+void Model::draw(ov::Renderer& r, const Mat4& base, const Pose& p, bool hurt, float light) const {
+    for (int i = 0; i < nparts_; i++) {
+        if (p.hide[i]) continue;
+        const ov::Mesh& m = hurt ? parts_[i].mesh_hurt : parts_[i].mesh;
+        if (light >= 0.0f) r.drawLit(m, part_matrix(base, p, i), light);
+        else r.draw(m, part_matrix(base, p, i));
+    }
 }

@@ -265,3 +265,16 @@ void lib_release_pid(uint64_t pid) {
     for (int i = 0; i < LIB_ENTRIES; i++)
         if (s_libs[i].used && s_libs[i].pid == pid) s_libs[i].used = 0;
 }
+
+// Для отчёта о падении: RIP внутри слота библиотеки -> её файл и смещение,
+// которое потом ищется в nm -n по её .elf (база образа — 0)
+int lib_where(uint64_t pid, uint64_t va, const char** path, uint64_t* off) {
+    for (int i = 0; i < LIB_ENTRIES; i++) {
+        lib_entry_t* e = &s_libs[i];
+        if (!e->used || e->pid != pid || va < e->base || va >= e->base + LIB_SLOT_SIZE) continue;
+        *path = e->path;
+        *off = va - e->base;
+        return 1;
+    }
+    return 0;
+}

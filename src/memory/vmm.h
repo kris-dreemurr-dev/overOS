@@ -57,11 +57,14 @@ int  vmm_set_uc(uint64_t virt, uint64_t size);
 
 // Сисколлы: буфер/строка из Ring 3 целиком отображены в текущем адресном пространстве с правом USER
 int vmm_user_range_ok(uint64_t addr, uint64_t len);
+uint64_t vmm_user_page_phys(uint64_t va, int write);   // ~0 — страницы нет или прав нет
 int vmm_user_str_ok(uint64_t addr, uint64_t max);
 
 // Снять отображение одной страницы (физическую страницу не освобождает)
 void vmm_unmap_page(uint64_t* phys_pml4, uint64_t virt_addr);
 // то же, но возвращает физический адрес снятой страницы (0 — нечего снимать)
 uint64_t vmm_unmap_page_take(uint64_t* phys_pml4, uint64_t virt_addr);
+// Снять диапазон страниц, TLB рабочих ядер — один раз; сколько снято
+uint32_t vmm_unmap_range(uint64_t* phys_pml4, uint64_t va, uint32_t pages);
 
 #endif

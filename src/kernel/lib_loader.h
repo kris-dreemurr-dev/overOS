@@ -70,5 +70,7 @@ uint64_t lib_sym(int handle, const char* name);
 int      lib_close(int handle);
 void     lib_fork(uint64_t parent_pid, uint64_t child_pid);   // ребёнок наследует образы
 void     lib_release_pid(uint64_t pid);  // процесс завершился: отпустить его слоты
+// Чей это адрес: путь библиотеки процесса pid и смещение в её образе (1 — нашлась)
+int      lib_where(uint64_t pid, uint64_t va, const char** path, uint64_t* off);
 
 #endif

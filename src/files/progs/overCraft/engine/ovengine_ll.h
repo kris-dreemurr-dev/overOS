@@ -30,12 +30,17 @@ typedef struct {
     void         (*begin)(oe_renderer*, const ov::Camera*);
     void         (*draw)(oe_renderer*, const ov::Mesh*, const ov::Mat4*);
     void         (*draw_ex)(oe_renderer*, const ov::Mesh*, const ov::Mat4*, int);
+    void         (*draw_lit)(oe_renderer*, const ov::Mesh*, const ov::Mat4*, int, float);
     const uint32_t* (*texture_pixels)(const oe_renderer*, int, int*, int*);
     const float* (*depth)(const oe_renderer*, int*, int*);
     void         (*memory)(uint64_t*, uint64_t*, uint64_t*);
     void         (*end)(oe_renderer*);
     void         (*stats)(const oe_renderer*, ov::FrameStats*);
     void         (*parallel)(oe_renderer*, int, ov::JobFn, void*);
+    int          (*set_gpu)(oe_renderer*, int);
+    void         (*draw_static)(oe_renderer*, const ov::Mesh*, int, const ov::Mat4*, uint64_t, uint32_t);   // v12
+    int          (*static_gpu)(const oe_renderer*);
+    void         (*depth_area)(oe_renderer*, int, int, int, int);   // v13
     const char*  (*error_text)(int);
 } oe_api_t;
 
@@ -82,12 +87,17 @@ static inline int oe_bind(const char* dir) {
     OV_BIND(h, g_oe.begin, "oe_begin");
     OV_BIND(h, g_oe.draw, "oe_draw");
     OV_BIND(h, g_oe.draw_ex, "oe_draw_ex");
+    OV_BIND(h, g_oe.draw_lit, "oe_draw_lit");
     OV_BIND(h, g_oe.texture_pixels, "oe_texture_pixels");
     OV_BIND(h, g_oe.depth, "oe_depth");
     OV_BIND(h, g_oe.memory, "oe_memory");
     OV_BIND(h, g_oe.end, "oe_end");
     OV_BIND(h, g_oe.stats, "oe_stats");
     OV_BIND(h, g_oe.parallel, "oe_parallel");
+    OV_BIND(h, g_oe.set_gpu, "oe_set_gpu");
+    OV_BIND(h, g_oe.draw_static, "oe_draw_static");
+    OV_BIND(h, g_oe.static_gpu, "oe_static_gpu");
+    OV_BIND(h, g_oe.depth_area, "oe_depth_area");
     OV_BIND(h, g_oe.error_text, "oe_error_text");
     const void* const* p = (const void* const*)&g_oe.version;
     for (unsigned i = 0; i < (sizeof(g_oe) - sizeof(void*)) / sizeof(void*); i++) if (!p[i]) return -2;
@@ -129,6 +139,9 @@ public:
     void draw(const Mesh& m, const Mat4& model) { g_oe.draw(r_, &m, &model); }
     // Поверх мира (рука, предмет в руке): model — от глаза, проекция — Camera::overlay_proj
     void drawOverlay(const Mesh& m, const Mat4& model) { g_oe.draw_ex(r_, &m, &model, OE_DRAW_OVERLAY); }
+    // Со своим светом (мобы, предметы, рука): яркость = shade * light
+    void drawLit(const Mesh& m, const Mat4& model, float light) { g_oe.draw_lit(r_, &m, &model, 0, light); }
+    void drawOverlayLit(const Mesh& m, const Mat4& model, float light) { g_oe.draw_lit(r_, &m, &model, OE_DRAW_OVERLAY, light); }
     // Пиксели текстуры 0xAARRGGBB (значки блоков); nullptr — нет такой
     const uint32_t* texturePixels(int tex, int* w, int* h) const { return g_oe.texture_pixels(r_, tex, w, h); }
     // z-буфер прошлого oe_end (1/w; 0 — небо), размер — внутренний, с учётом процента
@@ -136,6 +149,13 @@ public:
     // Куча движка: занято / всего / самый большой свободный кусок (F3)
     static void memory(uint64_t* used, uint64_t* total, uint64_t* largest) { g_oe.memory(used, total, largest); }
     void end() { g_oe.end(r_); }
+    // Рисовать на GPU (Intel HD), если он есть; ответ — будет ли
+    int setGpu(bool on) { return g_oe.set_gpu(r_, on ? 1 : 0); }
+    // Сетка в памяти GPU (мир) из n кусков: key — постоянное место сетки, gen — номер содержимого
+    void drawStatic(const Mesh* parts, int n, const Mat4& model, uint64_t key, uint32_t gen) { g_oe.draw_static(r_, parts, n, &model, key, gen); }
+    bool staticGpu() const { return g_oe.static_gpu(r_) != 0; }
+    // Где после кадра нужен z-буфер (depth()): прямоугольник окна [x0, x1) x [y0, y1)
+    void depthArea(int x0, int y0, int x1, int y1) { g_oe.depth_area(r_, x0, y0, x1, y1); }
     FrameStats stats() const { FrameStats s; g_oe.stats(r_, &s); return s; }
 
     // fn(ctx, 0..count-1, поток) на всех потоках движка; возвращается, когда всё готово

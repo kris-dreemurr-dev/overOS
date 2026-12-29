@@ -3,12 +3,17 @@
 
 #include <stdint.h>
 
+// Запись каталога. name — короткое имя (до 31 байта, обрезано по границе
+// символа), clean_name — полное длинное имя (до 255 байт UTF-8). Та же
+// раскладка у ov_dirent_t (ovos.h), sys_file_info_t (Desktop/syscalls.h) и
+// fs_file_info_api_t (drivers/api.h): структура копируется в Ring 3 как есть.
+#define FS_NAME_MAX 256
 typedef struct {
-    char name[32];      // Поддержка длинных имен (LFN)
+    char name[32];
     uint8_t attr;
     uint32_t size;
     uint32_t cluster;
-    char clean_name[64];
+    char clean_name[FS_NAME_MAX];
 } __attribute__((packed)) fs_file_info_t;
 
 // Универсальный API файловой системы

@@ -47,6 +47,7 @@ class Inventory;
 struct HudInfo {
     int fps;
     float frame_ms;
+    float wall_ms;              // между кадрами (сглажено): от него — загрузка видеокарты
     ov::FrameStats st;
     int chunks, sections;
     ov::Vec3 pos;
@@ -70,9 +71,19 @@ void draw(ui_win_t* w, ov::Renderer& r, const HudInfo& h);
 void death(ui_win_t* w);
 // Рамка вокруг блока (x, y, z): проекция 12 рёбер куба
 // Пиксели, закрытые чем-то ближе (другой блок, рука), не рисуются: сверка с z-буфером движка
-void outline(ui_win_t* w, ov::Renderer& r, const ov::Mat4& view_proj, const ov::Vec3& eye, int x, int y, int z);
+// Прямоугольник окна, который займёт рамка блока (с запасом): там движку
+// нужно отдать z-буфер кадра (Renderer::depthArea). false — рамки не будет
+bool outline_area(int W, int H, const ov::Mat4& view_proj, int x, int y, int z, const float* box, int out[4]);
+void outline(ui_win_t* w, ov::Renderer& r, const ov::Mat4& view_proj, const ov::Vec3& eye, int x, int y, int z,
+             const float* box = nullptr);
 // Экран «мир строится»
 void loading(ui_win_t* w, int percent);
+// Меню игры (Esc): «Вернуться к игре» и ползунок дальности прорисовки, как
+// в Minecraft. radius меняется, пока ползунок тянут; ответ: PAUSE_RESUME —
+// нажали «Вернуться», PAUSE_RADIUS — ползунок отпустили (применить и
+// сохранить), 0 — ничего
+enum { PAUSE_NONE = 0, PAUSE_RESUME = 1, PAUSE_RADIUS = 2 };
+int pause_menu(ui_win_t* w, int* radius);
 
 } // namespace hud
 

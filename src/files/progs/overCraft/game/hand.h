@@ -28,7 +28,8 @@ struct HandAnim {
 };
 
 namespace hand {
-void draw(ov::Renderer& r, const Model& steve, const Player& p, const HandAnim& a);
+// light — яркость в клетке игрока (World::brightness): в пещере и ночью рука темнее
+void draw(ov::Renderer& r, const Model& steve, const Player& p, const HandAnim& a, float light = 1.0f);
 }
 
 #endif

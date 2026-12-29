@@ -4,6 +4,9 @@
 #include "../drivers/hda.h"
 #include "../drivers/usb/hid.h"
 #include "cpu.h"
+#include "hwinfo.h"
+#include "../drivers/display.h"
+#include "../drivers/igpu.h"
 #include "contheme.h"
 #include "../drivers/pci.h"
 #include "../fs/fs.h"
@@ -15,6 +18,7 @@
 #include "tty.h"
 #include "config.h"
 #include "loader_kernel.h"
+#include "sys_loader.h"
 #include "../fs/mount.h"
 #include "login.h"
 
@@ -52,6 +56,10 @@ int g_lfb_wc_entries = 0;            // записей таблиц страни
 uint16_t screen_width;
 uint16_t screen_height;
 uint16_t screen_pitch;
+// Загрузочный режим: под него выделены кадр (отображение LFB) и буферы
+// консолей, поэтому display_apply не поднимается выше него
+uint16_t screen_max_w, screen_max_h;
+static uint32_t s_lfb_bytes;           // отображено байт кадра
 
 // Прототипы графики (определены ниже в этом файле)
 void flush_buffer(void);
@@ -449,6 +457,44 @@ void clear_screen(uint32_t color) {
     con->total_scrolled_px = 0;
     con->scroll_offset_px = 0;
     gfx_mark_all_dirty();
+}
+
+// Сменить разрешение на лету (overSettings → «Экран», сисколл 146).
+// Железо меняет драйвер (drivers/display.c), здесь — всё, что знает размер
+// экрана: глобальные размеры, консоли tty1..tty6 (их буферы выделены под
+// загрузочный режим, так что новый в них помещается), курсор мыши и копия
+// кадра у /dev/fb0. Псевдотерминалы не трогаем: у них размер окна.
+// Композитор замечает новый размер сам (ioctl /dev/fb0) и перекладывает окна.
+extern void mouse_clamp_to_screen(void);
+int display_apply(int w, int h) {
+    int pitch = 0;
+    int r = display_hw_set(w, h, &pitch);
+    if (r) return r;
+    uint64_t fl;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) :: "memory");
+    screen_width = (uint16_t)w;
+    screen_height = (uint16_t)h;
+    screen_pitch = (uint16_t)pitch;
+    fill32((uint32_t*)lfb, 0, s_lfb_bytes / 4);          // и полосы, и хвосты старых строк
+    for (int i = 0; i < MAX_TTYS; i++) {
+        tty_t* t = tty_get(i);
+        if (!t || !t->buffer) continue;
+        t->w_px = w;
+        t->h_px = h;
+        fill32(t->buffer, t->bg_color, (size_t)w * h);
+        t->cursor_x = 0;
+        t->cursor_y = 0;
+        t->prompt_min_x = 0;
+        t->total_scrolled_px = 0;                     // шаг кольца прокрутки сменился
+        t->scroll_offset_px = 0;
+    }
+    g_lfb_gen++;                                      // копия кадра у /dev/fb0 устарела
+    __asm__ volatile("push %0; popfq" :: "r"(fl) : "memory", "cc");
+    mouse_clamp_to_screen();
+    gfx_mark_all_dirty();
+    tty_t* a = tty_get(tty_get_active_id());
+    if (a && !a->gfx_mode) flush_buffer();
+    return 0;
 }
 
 void scroll_screen(void) {
@@ -1253,18 +1299,58 @@ DEF_STUB(24) DEF_STUB(25) DEF_STUB(26) DEF_STUB(27)
 DEF_STUB(28) DEF_STUB(29) DEF_STUB(30) DEF_STUB(31)
 static int sched_preempt_counter = 0;
 
+// === Kernel Watchdog (детектор зависаний fs_lock/USB и soft-lockup планировщика) ===
+extern volatile uint32_t g_fs_lock_since;
+extern char              g_fs_lock_holder[24];
+extern char              g_fs_lock_op[16];
+extern char              g_fs_lock_path[96];
+
+static volatile int      g_wd_armed    = 0;
+static volatile uint32_t g_wd_kmain_hb = 0;
+static volatile int      g_wd_fired    = 0;
+static char              g_wd_reason[220];
+
+static void wd_cat(char* dst, int cap, const char* s) {
+    int n = 0; while (dst[n] && n < cap - 1) n++;
+    if (s) while (*s && n < cap - 1) dst[n++] = *s++;
+    dst[n] = '\0';
+}
 
 void timer_isr_handler(void) {
     timer_ticks++;
 
     // Тик достаётся той задаче, которая была на процессоре: из этих счётчиков
     // диспетчер задач считает загрузку (простой — это тики pid 0, он же hlt).
-    {
-        task_t* run = sched_get_current_task();
-        if (run) run->cpu_ticks++;
-    }
+    task_t* run = sched_get_current_task();
+    if (run) run->cpu_ticks++;
 
     outb(0x20, 0x20);
+
+    // Watchdog: ловим мёртвый fs_lock/USB (>10с) или зависшую задачу Ring 0 (>12с)
+    if (g_wd_armed && !g_wd_fired) {
+        uint32_t fs_since = g_fs_lock_since;
+        if (fs_since != 0 && (timer_ticks - fs_since) > 10000U) {
+            g_wd_fired = 1;
+            g_wd_reason[0] = '\0';
+            wd_cat(g_wd_reason, sizeof(g_wd_reason), "WATCHDOG: FS_LOCK/USB HANG (>10s) | holder=");
+            wd_cat(g_wd_reason, sizeof(g_wd_reason), g_fs_lock_holder);
+            if (g_fs_lock_op[0]) {
+                wd_cat(g_wd_reason, sizeof(g_wd_reason), " | op=");
+                wd_cat(g_wd_reason, sizeof(g_wd_reason), g_fs_lock_op);
+            }
+            if (g_fs_lock_path[0]) {
+                wd_cat(g_wd_reason, sizeof(g_wd_reason), " | path=");
+                wd_cat(g_wd_reason, sizeof(g_wd_reason), g_fs_lock_path);
+            }
+            show_bsod(g_wd_reason, timer_ticks - fs_since, 0xFD, 0, 0);
+        } else if (g_wd_kmain_hb != 0 && (timer_ticks - g_wd_kmain_hb) > 12000U) {
+            g_wd_fired = 1;
+            g_wd_reason[0] = '\0';
+            wd_cat(g_wd_reason, sizeof(g_wd_reason), "WATCHDOG: KERNEL SOFT-LOCKUP (>12s) | task=");
+            wd_cat(g_wd_reason, sizeof(g_wd_reason), (run && run->name[0]) ? run->name : "unknown");
+            show_bsod(g_wd_reason, timer_ticks - g_wd_kmain_hb, 0xFE, 0, 0);
+        }
+    }
 
     // Звуковую очередь обслуживает ядро, а не программа: иначе стоит плееру
     // замолчать (пауза, переключение TTY), и DMA пойдёт по второму кругу.
@@ -1507,6 +1593,7 @@ void check_and_run_autostart(void) {
 
 void kernel_main(void) {
     vbe_info_t* vbe = (vbe_info_t*)(uintptr_t)0x8000;
+    hwinfo_save_boot();                   // блоки VBE для overInfo, пока 0x8000 не занял трамплин SMP
 
     screen_width = vbe->width;
     screen_height = vbe->height;
@@ -1577,6 +1664,9 @@ void kernel_main(void) {
     vmm_set_wc(DMAP_BASE + lfb_phys, fb_size);
 
     lfb = (uint32_t*)lfb_phys;
+    s_lfb_bytes = (uint32_t)fb_size;
+    screen_max_w = screen_width;
+    screen_max_h = screen_height;
 
     // Консоль живёт в tty_t, поэтому TTY1 надо поднять ДО первого kputs: иначе
     // загрузочные сообщения и логотип уходили в никуда (буфера ещё нет)
@@ -1620,15 +1710,23 @@ void kernel_main(void) {
     // флешки (см. fs/mount.c). Создаётся после sched_init: это поток ядра.
     mount_start();
 
+    // Менеджер драйверов (.drv): фоновый поллинг загруженных драйверов (в т.ч. /drivers/net.drv)
+    drvman_start();
+
+    // Включаем Kernel Watchdog после завершения загрузки
+    g_wd_kmain_hb = timer_ticks;
+    g_wd_armed = 1;
+
     uint8_t cursor_visible = 1;
     uint32_t last_blink = 0;
 
     while (1) {
+        g_wd_kmain_hb = timer_ticks;
         //keyboard_poll_handler();
         ps2_hw_service();   // клавиатура: единый читатель, раскладывает по очередям TTY + ловит Ctrl+C
         update_mouse_state();
 
-        sleep_ms(2);   // чаще опрашиваем PS/2: мышь не должна ждать 10 мс на каждый пакет
+        __asm__ volatile("sti; hlt");   // экономим ЦП до следующего 1000 Гц тика (PID 0 никогда не усыпляем!)
 
         if ((timer_ticks - last_blink) >= 500) {
             cursor_visible = !cursor_visible;
@@ -1649,6 +1747,7 @@ void kernel_main(void) {
             // предыдущий замер. Снимаем его тут, раз в полсекунды: кто бы
             // потом ни спросил, значение будет свежим, а не паспортным.
             cpu_current_mhz();
+            igpu_tick();                // GPU простаивает — вернуть ему низкую частоту
         }
 
         sched_yield();

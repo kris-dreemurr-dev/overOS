@@ -3,6 +3,7 @@ Copyright (C) 1996-1997 Id Software, Inc.
 */
 
 #include "quakedef.h"
+#include "ovos.h"
 #include <stdint.h>
 
 extern void QG_Init(void);
@@ -29,7 +30,7 @@ void QG_Create(int argc, char *argv[])
 {
 	static quakeparms_t parms;
 
-	parms.memsize = 8*1024*1024;
+	parms.memsize = 16*1024*1024;
 	parms.membase = malloc (parms.memsize);
 	parms.basedir = ".";
 
@@ -48,16 +49,26 @@ int main(void)
     uint64_t tsc_per_ms = sys_tsc_per_ms();
     if (tsc_per_ms == 0) tsc_per_ms = 2000000;
 
-    char* argv[] = {
-        [0] = "quake",
-        [1] = "-basedir",
-        [2] = ".",
-        [3] = 0
-    };
+    static char argbuf[64];
+    argbuf[0] = '\0';
+    ov_get_arg(argbuf, sizeof(argbuf));
+
+    char* argv[20];
+    int argc = 0;
+    argv[argc++] = "quake";
+    argv[argc++] = "-basedir";
+    argv[argc++] = ".";
+    if (strcmp(argbuf, "lanhost") == 0) {
+        argv[argc++] = "-listen"; argv[argc++] = "8";
+        argv[argc++] = "+deathmatch"; argv[argc++] = "1";
+        argv[argc++] = "+hostname";   argv[argc++] = "overOS-Quake1";
+        argv[argc++] = "+map";        argv[argc++] = "start";
+    }
+    argv[argc] = 0;
 
     // 1. Инициализация HAL и самого движка Quake
     QG_Init();
-    QG_Create(3, argv);
+    QG_Create(argc, argv);
 
     // 2. Включаем видеорежим в devOS через int 0x80 (как в Doom)
     __asm__ volatile ("int $0x80" : : "a"(5), "b"(0x00000000) : "memory");
@@ -71,9 +82,9 @@ int main(void)
         // Время кадра в секундах
         double duration = ((double)(current_tsc - last_tsc) / (double)tsc_per_ms) / 1000.0;
 
-        // Ограничитель, чтобы процессор не крутился чаще 1000 FPS
-        if (duration < 0.001) {
-            __asm__ volatile ("pause");
+        // Ограничитель + отдаём квант планировщику (для Ethernet и Desktop)
+        if (duration < 0.004) {
+            ov_sleep(2);
             continue;
         }
 

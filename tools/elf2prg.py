@@ -92,6 +92,9 @@ if resources:
         data += blob
     res_blob = table + entries + data
 
+stack_kb = int(opt("--stack")) if opt("--stack") else 512
+stack_size = stack_kb * 1024
+
 # 3. Упаковываем 64-байтный заголовок DPRG
 header = struct.pack(
     "<4sIQQQQQQQ",
@@ -101,7 +104,7 @@ header = struct.pack(
     entry_point,
     code_size,
     bss_size,
-    512 * 1024,
+    stack_size,
     is_desktop,
     res_off
 )

@@ -18,6 +18,7 @@
 
 #include "smp.h"
 #include "sched.h"
+#include "bsod.h"
 #include "../memory/vmm.h"
 
 extern uint64_t g_tsc_per_ms;
@@ -57,6 +58,7 @@ typedef struct {
     volatile int      fault;             // программа упала на этом ядре
     int               fault_vec;
     uint64_t          fault_rip;
+    uint64_t          fault_cr2;
     int               fault_pid;
     uint32_t          apic_id;
     uint64_t          online_tsc;
@@ -116,6 +118,13 @@ static uint32_t lapic_id(void) {
 static void lapic_eoi(void) { lapic_write(0xB0, 0); }
 
 static void lapic_icr(uint32_t dest, uint32_t low) {
+    // Прерывание не должно обогнать то, что мы записали перед ним (stop,
+    // счётчик партии, запрос сброса TLB): в режиме x2APIC wrmsr в ICR не
+    // упорядочен с предыдущими записями в память — рабочее ядро получало IPI
+    // раньше, чем видело новое значение, и засыпало снова (потерянное
+    // пробуждение: игра висла, а убитая — оставляла ядро «не ответившим»).
+    // Linux ставит здесь то же самое (weak_wrmsr_fence)
+    __asm__ volatile ("mfence; lfence" ::: "memory");
     if (s_x2apic) {
         wrmsr(0x830, ((uint64_t)dest << 32) | low);
         return;
@@ -236,6 +245,7 @@ void smp_ap_exception(uint64_t* frame) {
     smp_cpu_t* c = this_cpu();
     c->fault_vec = (int)frame[15];
     c->fault_rip = frame[17];
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(c->fault_cr2));
     c->fault_pid = c->owner_pid;
     __atomic_store_n(&c->fault, 1, __ATOMIC_SEQ_CST);
     ap_abandon(c);
@@ -254,7 +264,11 @@ uint64_t smp_ap_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uin
         case SYS_WAIT_U32: {
             if ((a1 & 3) || !vmm_user_range_ok(a1, 4)) return (uint64_t)-1;
             volatile uint32_t* p = (volatile uint32_t*)a1;
-            c->wait_addr = a1;
+            // Запись «жду этот адрес» и чтение значения разделены полным
+            // барьером: x86 может прочитать раньше, чем запись станет видна
+            // основному ядру, — тогда оно не видит ждущего и не будит, а мы
+            // успели прочитать старое значение и засыпаем навсегда
+            __atomic_store_n(&c->wait_addr, a1, __ATOMIC_SEQ_CST);
             while (*p == (uint32_t)a2) {
                 if (c->stop) ap_abandon(c);
                 uint64_t t = rdtsc();
@@ -304,6 +318,8 @@ void ap_main(int idx) {
         "mov $0x28, %%ax\n\t ltr %%ax\n\t"
         : : "m"(gdtr) : "rax", "memory");
     idt_load_this_cpu();
+    extern void cpu_enable_avx_ap(void);
+    cpu_enable_avx_ap();                  // XCR0: AVX программам и на этом ядре
     wrmsr(0x277, s_pat);                  // тот же PAT, что у основного (WC для экрана)
 
     if (s_x2apic) {
@@ -445,12 +461,25 @@ void smp_flush_space(uint64_t cr3) {
 }
 
 void smp_poll(void) {
+    // Ядро, не ответившее на «стоп» (CPU_BROKEN), могло просто проспать
+    // потерянное прерывание: будим его снова — дойдёт до простоя, ap_idle само
+    // вернёт ему CPU_IDLE, и оно снова в строю без перезагрузки
+    for (int i = 0; i < SMP_MAX; i++) {
+        smp_cpu_t* c = &s_cpu[i];
+        if (c->state == CPU_BROKEN && c->apic_id) {
+            c->stop = 1;
+            ipi(c);
+        }
+    }
     for (int i = 0; i < SMP_MAX; i++) {
         smp_cpu_t* c = &s_cpu[i];
         if (!c->fault) continue;
         c->fault = 0;
         kdebug("[smp] worker thread crashed, killing its process\n", 0xFF5555);
-        if (c->fault_pid > 0) sched_send_signal((uint64_t)c->fault_pid, 11);
+        if (c->fault_pid > 0) {
+            crash_report((uint64_t)c->fault_pid, c->fault_vec, c->fault_rip, c->fault_cr2, 1);
+            sched_send_signal((uint64_t)c->fault_pid, 11);
+        }
     }
 }
 
@@ -513,6 +542,9 @@ uint64_t smp_bsp_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, in
             return 0;
         }
         case SYS_WAKE:
+            // Значение программа могла записать обычной записью: до чтения
+            // wait_addr рабочих оно должно стать видно (пара к барьеру в SYS_WAIT_U32)
+            __asm__ volatile ("mfence" ::: "memory");
             for (int i = 0; i < SMP_MAX; i++) {
                 smp_cpu_t* c = &s_cpu[i];
                 if (c->state == CPU_RUNNING && c->cr3 == cr3 && c->wait_addr) ipi(c);

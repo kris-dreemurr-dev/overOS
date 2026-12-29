@@ -2,6 +2,7 @@
 #include "libgfx/bmp.h"
 #include "libgfx/png.h"
 #include "syscalls.h"
+#include "ovos.h"
 #include "icons.h"
 #include "cursors.h"
 #include "libgfx/uifont.h"
@@ -35,6 +36,20 @@ void gfx_init(int fb_fd) {
     // Шрифт интерфейса читается из /sys/fonts/ui.ttf. Не нашёлся — рисуем
     // растровым 8x16: интерфейс останется читаемым, просто «консольным».
     uif_init();
+}
+
+// Разрешение сменили на лету (overSettings → «Экран», ядро — display_apply).
+// Задний буфер и буфер обоев выделены под загрузочный режим, а новый режим
+// не бывает больше него, поэтому достаточно сменить размеры.
+int gfx_screen_changed(void) {
+    fb_var_info_t fi = {0};
+    if (sys_ioctl(g_fb_fd, 0x4600, &fi) < 0 || !fi.width || !fi.height) return 0;
+    if (fi.width == g_screen_w && fi.height == g_screen_h) return 0;
+    if ((uint64_t)fi.width * fi.height * 4 > g_buf_bytes) return 0;
+    g_screen_w = fi.width;
+    g_screen_h = fi.height;
+    gfx_cursor_forget();                 // сохранённый кусок под курсором — из старого кадра
+    return 1;
 }
 
 void gfx_draw_rect(int rx, int ry, int rw, int rh, uint32_t color) {
@@ -291,9 +306,57 @@ void gfx_cursor_rows(int* y0, int* y1) {
     *y1 = s_cur_by + s_cur_bh;
 }
 
+// --- Аппаратный курсор --------------------------------------------------------
+// Если видеокарта умеет (сейчас — Intel, см. drivers/display.c), курсор рисует
+// её отдельная плоскость: мы отдаём ядру картинку при смене формы, а позицию
+// оно пишет само на каждом шаге мыши. Тогда движение мыши не стоит нам вообще
+// ничего, и курсор не ждёт кадра, даже когда композитор занят. Не умеет или
+// выключили (команда hwcursor off) — работает программный курсор ниже.
+static int s_hw = -1;                    // -1 — не спрашивали, 0 нет, 1 есть
+static int s_hw_shape = -2;              // какая форма загружена (-1 — скрыт)
+static uint32_t s_hw_img[64 * 64];
+
+void gfx_cursor_hw_recheck(void) {
+    int now = ov_hwcursor_available() > 0;
+    if (now != s_hw) {
+        s_hw = now;
+        s_hw_shape = -2;                 // перезагрузить форму или вернуть программный
+        s_cur_have = 0;
+    }
+}
+
+int gfx_cursor_is_hw(void) { return s_hw > 0; }
+
+static int hw_cursor(int shape) {
+    if (s_hw < 0) gfx_cursor_hw_recheck();
+    if (s_hw <= 0) return 0;
+    if (shape == s_hw_shape) return 1;
+    if (shape == GFX_CUR_HIDDEN) {
+        ov_hwcursor_show(0);
+        s_hw_shape = shape;
+        return 1;
+    }
+    const cursor_shape_t* c = &g_cursors[shape];
+    for (int i = 0; i < 64 * 64; i++) s_hw_img[i] = 0;          // прозрачно
+    for (int y = 0; y < CUR_H; y++)
+        for (int x = 0; x < CUR_W; x++) {
+            char ch = c->rows[y][x];
+            if (ch == '#') s_hw_img[y * 64 + x] = 0xFF000000u;
+            else if (ch == '.') s_hw_img[y * 64 + x] = 0xFFFFFFFFu;
+        }
+    if (ov_hwcursor_image(s_hw_img, c->hot_x, c->hot_y) != 0) {   // ядро отказало — назад к своему
+        s_hw = 0;
+        return 0;
+    }
+    ov_hwcursor_show(1);
+    s_hw_shape = shape;
+    return 1;
+}
+
 void gfx_draw_cursor(int mx, int my, int shape) {
+    if (shape != GFX_CUR_HIDDEN && (shape < 0 || shape >= WP_CUR_COUNT)) shape = WP_CUR_ARROW;
+    if (hw_cursor(shape)) { s_cur_have = 0; return; }
     if (shape == GFX_CUR_HIDDEN) { s_cur_have = 0; return; }
-    if (shape < 0 || shape >= WP_CUR_COUNT) shape = WP_CUR_ARROW;
     const cursor_shape_t* c = &g_cursors[shape];
 
     // Сохраняем то, что под курсором (с запасом на горячую точку)

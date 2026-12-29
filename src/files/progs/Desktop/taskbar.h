@@ -11,7 +11,7 @@ enum PopupType {
     POPUP_CLOCK
 };
 
-#define MAX_MENU_APPS 16
+#define MAX_MENU_APPS 32
 #define CTX_TYPE_NONE      0
 #define CTX_TYPE_DESKTOP   1
 #define CTX_TYPE_EXPLORER  2

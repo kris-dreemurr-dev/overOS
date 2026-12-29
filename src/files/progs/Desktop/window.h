@@ -62,12 +62,14 @@ void      window_set_grab(window_t* w, int on);
 int       window_grab_active(void);
 void      window_grab_release(void);
 void      window_grab_feed(int* cx, int* cy);   // смещения захватившему окну, курсор — в его центр   // развёрнутое окно закрывает обои целиком   // быстрый кадр: только клиентские области
+void      window_screen_changed(void);       // экран сменил размер — переложить окна
 void      window_toggle_max(window_t* w);     // развернуть/вернуть окно
 void      window_request_close(window_t* w);  // попросить клиента закрыться ([X], меню панели)
 void      window_draw_resize_hint(void);     // контур окна, пока тянут за край
 int       window_btn_at(const window_t* w, int mx, int my);   // кнопка шапки под точкой
 void      window_apply_resize(window_t* w, int shm_id, int nw, int nh);   // клиент прислал новый буфер
 int       window_handle_mouse(int mouse_x, int mouse_y, int left_pressed, int prev_left_pressed);
+void      window_post_buttons(int mouse_x, int mouse_y, int buttons);   // ПКМ/СКМ окну под курсором
 window_t* window_get_by_id(int id);
 window_t* window_get_list(int* out_count);
 

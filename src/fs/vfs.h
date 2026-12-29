@@ -3,10 +3,11 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "../kernel/config.h"
 
-#define MAX_FD          32
-#define MAX_VFS_NODES   64
-#define MAX_GLOBAL_FDS  128
+#define MAX_FD          64
+#define MAX_VFS_NODES   128
+#define MAX_GLOBAL_FDS  256
 
 // Типы узлов
 #define VFS_FILE        0x01
@@ -31,7 +32,7 @@ typedef struct vfs_ops {
 } vfs_ops_t;
 
 typedef struct vfs_node {
-    char        name[64];
+    char        name[OV_PATH_MAX];   // полный путь файла (было 64: длинные пути читались по обрезанному)
     uint32_t    type;
     uint64_t    size;
     uint32_t    flags;

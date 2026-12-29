@@ -91,6 +91,8 @@ typedef struct {
 } __attribute__((packed)) xhci_erst_t;
 
 // ------------------------------------------------------- таблица устройств
+#include "hid.h"
+
 #define XDEV_MAX 8
 #define XHID_MAX 3          // HID-интерфейсов на устройство (клавиатура + мышь в одном приёмнике)
 #define XHID_QUEUED 8       // столько передач interrupt IN держим в очереди на точку
@@ -99,6 +101,8 @@ typedef struct {
     uint8_t  iface, proto;  // номер интерфейса; протокол 1 — клавиатура, 2 — мышь
     uint8_t  ep, interval;  // номер точки interrupt IN и bInterval из дескриптора
     uint16_t mps;
+    uint16_t rdesc_len;     // длина дескриптора отчёта (из HID-дескриптора 0x21)
+    hid_mouse_layout_t layout;   // мышь в report-протоколе: где кнопки, X, Y, колесо
     int      dci;
     int      kb;            // номер клавиатуры в hid.c
     volatile int active;    // таймер обслуживает эту точку
@@ -149,6 +153,8 @@ int   xhci_wait_transfer(int slot, int dci, uint64_t trb_phys, xhci_trb_t* out, 
 void  xhci_ring_push(xhci_trb_t* ring, uint64_t phys, uint32_t* idx, uint32_t* cycle,
                      uint64_t param, uint32_t status, uint32_t control);
 void  xhci_doorbell(int slot, uint32_t target);
+int   xhci_control_in(xhci_dev_t* d, uint8_t rtype, uint8_t req, uint16_t value,
+                      uint16_t index, uint16_t len, uint64_t buf_phys);   // принято байт или <0
 int   xhci_control_nodata(xhci_dev_t* d, uint8_t rtype, uint8_t req, uint16_t value, uint16_t index);
 int   xhci_dev_present(xhci_dev_t* d);
 void  xhci_dev_gone(xhci_dev_t* d);

@@ -10,7 +10,7 @@ extern int  kernel_create_fs_entry(const char* path, int is_dir);
 #define MAX_USERS      16
 #define MAX_GROUPS     16
 #define MAX_PERMS      128
-#define ETC_BUF_SIZE   8192
+#define ETC_BUF_SIZE   65536    // /etc/perms: до MAX_PERMS путей по PERM_PATH_MAX
 
 typedef struct {
     char name[USER_NAME_MAX];
@@ -254,17 +254,26 @@ static void load_perms(void) {
     while ((line = u_next_line(&cur)) && g_perm_count < MAX_PERMS) {
         while (*line == ' ' || *line == '\t') line++;
         if (line[0] == '#' || line[0] == '\0') continue;
+        // "путь uid gid режим": три числа — с конца, всё до них — путь. Делить
+        // строку по пробелам слева нельзя: в имени файла бывает пробел, и
+        // "/home/kris/мой файл.txt 1000 1000 0644" разбиралось неверно.
         char* f[4];
         int n = 0;
-        // поля через пробелы/табы (несколько подряд)
-        char* p = line;
-        while (*p && n < 4) {
-            while (*p == ' ' || *p == '\t') *p++ = '\0';
-            if (!*p) break;
-            f[n++] = p;
-            while (*p && *p != ' ' && *p != '\t') p++;
+        char* end = line;
+        while (*end) end++;
+        while (n < 3) {
+            while (end > line && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+            char* q = end;
+            while (q > line && q[-1] != ' ' && q[-1] != '\t') q--;
+            if (q == end || q == line) break;
+            f[3 - n] = q;
+            n++;
+            end = q;
         }
-        if (n < 4) continue;
+        if (n < 3) continue;
+        while (end > line && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        if (end == line) continue;
+        f[0] = line;
         perm_rec_t* r = &g_perms[g_perm_count++];
         perm_normalize(f[0], "/", r->path, PERM_PATH_MAX);
         r->uid  = u_atoi(f[1], 10);
@@ -852,7 +861,12 @@ void perm_on_remove(const char* path, const char* base) {
             match = (k == len && p[len] == '/');
         }
         if (match) {
-            g_perms[i] = g_perms[--g_perm_count];
+            --g_perm_count;                         // запись крупная: копируем байтами, без memcpy
+            if (i != g_perm_count) {
+                uint8_t* d = (uint8_t*)&g_perms[i];
+                const uint8_t* src = (const uint8_t*)&g_perms[g_perm_count];
+                for (unsigned b = 0; b < sizeof(perm_rec_t); b++) d[b] = src[b];
+            }
             changed = 1;
         } else {
             i++;

@@ -42,6 +42,13 @@ void Player::set_creative(bool on) {
     fall_ = 0.0f;
 }
 
+void Player::set_spectator(bool on) {
+    spectator = on;
+    if (on) { creative = true; flying = true; sneaking = false; sprinting = false; vel = Vec3(); }
+    else { flying = false; }
+    fall_ = 0.0f;
+}
+
 Vec3 Player::forward() const {
     float cp = ov::cos(pitch);
     return Vec3(ov::sin(yaw) * cp, ov::sin(pitch), -ov::cos(yaw) * cp);
@@ -75,6 +82,26 @@ bool Player::damage(int amount) {
     return true;
 }
 
+// Как в Minecraft (броня без «прочности» toughness): урон уменьшается на
+// max(броня / 5, броня - урон / 2) двадцать пятых, не больше 20/25. Полная
+// железная броня (15) от зомби (3) оставляет 1.4 — дробная часть копится.
+// Каждая надетая вещь изнашивается на max(1, урон / 4)
+bool Player::attacked(int amount) {
+    if (creative || dead || amount <= 0 || invuln_ > 0.0f) return false;
+    if (armor <= 0) return damage(amount);
+    float a = (float)armor, red = a / 5.0f, alt = a - (float)amount * 0.5f;
+    if (alt > red) red = alt;
+    if (red > 20.0f) red = 20.0f;
+    float d = (float)amount * (1.0f - red / 25.0f) + dmg_frac_;
+    int whole = (int)d;
+    dmg_frac_ = d - (float)whole;
+    armor_wear += amount / 4 > 1 ? amount / 4 : 1;
+    if (whole > 0) return damage(whole);
+    hurt_time = 0.5f;                                   // удар был, хоть броня всё и приняла
+    invuln_ = INVULN_TIME;
+    return true;
+}
+
 void Player::eat(int points, float sat) {
     food += points;
     if (food > MAX_FOOD) food = MAX_FOOD;
@@ -92,10 +119,11 @@ void Player::update(float dt, const Input& in, World& w) {
         if (creative && clock_ - last_space_ < 0.3f) { flying = !flying; vel.y = 0.0f; last_space_ = -1.0f; }
         else last_space_ = clock_;
     }
-    if (creative && in.pressed(key::F)) { flying = !flying; vel.y = 0.0f; }
+    if (creative && !spectator && in.pressed(key::F)) { flying = !flying; vel.y = 0.0f; }
+    if (spectator) flying = true;                       // наблюдатель всегда летит
 
     // Присесть: на Shift (в полёте Shift — вниз). Встать — только если над головой есть место
-    bool want_sneak = in.down(key::SHIFT) && !flying;
+    bool want_sneak = in.down(key::SHIFT) && !flying && !spectator;
     if (want_sneak) sneaking = true;
     else if (sneaking && !phys::collides(w, pos, PLAYER_W * 0.5f, PLAYER_H)) sneaking = false;
 
@@ -130,10 +158,17 @@ void Player::update(float dt, const Input& in, World& w) {
     else if (d < -lim) body_yaw += d + lim;
 
     vitals(dt, w);
-    if (pos.y < -20.0f) {                              // выпали из мира
-        if (creative) spawn(w, ifloor(pos.x), ifloor(pos.z));
-        else { health = 0; dead = true; }
-    }
+    // Пустота, как в Minecraft: ниже -64 — 4 урона каждые полсекунды, и в
+    // творческом режиме тоже, броня и неуязвимость не помогают
+    if (pos.y < VOID_Y && !spectator) {                // наблюдатель неуязвим и тут
+        void_t_ += dt;
+        while (void_t_ >= 0.5f && !dead) {
+            void_t_ -= 0.5f;
+            health -= 4;
+            hurt_time = 0.5f;
+            if (health <= 0) { health = 0; dead = true; sprinting = false; flying = false; }
+        }
+    } else void_t_ = 0.0f;
 }
 
 void Player::step(const Input& in, World& w) {
@@ -150,8 +185,8 @@ void Player::step(const Input& in, World& w) {
     if (len > 0.0f) wish = wish * (1.0f / len);
 
     uint8_t at = w.get(ifloor(pos.x), ifloor(pos.y + 0.4f), ifloor(pos.z));
-    in_water = at == WATER;
-    head_in_water = w.get(ifloor(pos.x), ifloor(pos.y + eye_h_), ifloor(pos.z)) == WATER;
+    in_water = is_water(at);
+    head_in_water = is_water(w.get(ifloor(pos.x), ifloor(pos.y + eye_h_), ifloor(pos.z)));
 
     float speed = flying ? (sprinting ? FLY_SPEED * 2.0f : FLY_SPEED)
                          : (sneaking ? SNEAK_SPEED : (sprinting ? SPRINT_SPEED : WALK_SPEED));
@@ -169,6 +204,10 @@ void Player::step(const Input& in, World& w) {
         vel.y -= GRAVITY * 0.25f * dt;
         if (in.down(key::SPACE)) vel.y = 3.2f;                   // всплыть
         if (vel.y < -3.0f) vel.y = -3.0f;
+        // У берега: упёрлись в стену и над ней свободно — выпрыгнуть на неё
+        // (Minecraft: «horizontalCollision» в воде даёт толчок вверх)
+        if (in.down(key::SPACE) && wall_ && !phys::collides(w, Vec3(pos.x + wish.x * 0.3f, pos.y + 1.05f, pos.z + wish.z * 0.3f), PLAYER_W * 0.5f, height()))
+            vel.y = JUMP_SPEED;
     } else {
         vel.y -= GRAVITY * dt;
         if (vel.y < -MAX_FALL) vel.y = -MAX_FALL;
@@ -179,6 +218,13 @@ void Player::step(const Input& in, World& w) {
         }
     }
 
+    if (spectator) {                                    // сквозь блоки: без столкновений
+        pos += vel * dt;
+        on_ground = false;
+        wall_ = false;
+        in_water = false;
+        return;
+    }
     phys::Body b;
     b.pos = pos; b.vel = vel;
     b.hw = PLAYER_W * 0.5f; b.h = height();
@@ -193,21 +239,42 @@ void Player::step(const Input& in, World& w) {
     phys::move(w, b, d);
     float moved = ov::sqrt((b.pos.x - pos.x) * (b.pos.x - pos.x) + (b.pos.z - pos.z) * (b.pos.z - pos.z));
     pos = b.pos; vel = b.vel; on_ground = b.on_ground;
+    wall_ = b.hit_wall;
     if (b.hit_wall && sprinting && !flying) sprinting = false;   // упёрся в стену — бег кончился
 
     // Шаги для анимации и истощение от бега
     if (on_ground && !flying) walk_dist += moved;
     float target = (on_ground || in_water) && moved > 0.001f ? 1.0f : 0.0f;
     walk_amount += (target - walk_amount) * 0.08f;
+    // Шаги модели (вид от третьего лица, инвентарь) — как limbSwing в
+    // Minecraft: по пройденному по горизонтали и в воздухе тоже (бег с
+    // прыжками не замирает); сила — min(скорость за тик * 4, 1)
+    limb_dist += moved;
+    float lt = moved * (120.0f / 20.0f) * 4.0f;
+    if (lt > 1.0f) lt = 1.0f;
+    limb_amount += (lt - limb_amount) * 0.07f;
     if (!flying) add_exhaustion((sprinting ? 0.1f : (in_water ? 0.01f : 0.0f)) * moved);
 
-    // Падение: копим высоту, на земле — урон за всё, что выше трёх блоков
-    if (flying || in_water || creative) fall_ = 0.0f;
-    else if (!on_ground && pos.y < y0) fall_ += y0 - pos.y;
+    // Падение: копим высоту, на земле — урон за всё, что выше трёх блоков.
+    // Как в Minecraft: высота считается по тикам (1/20 с), и последний тик —
+    // тот, в котором коснулись земли, — не входит. Поэтому прыжок с двух
+    // блоков (1.25 + 2 = 3.25) не ранит, а падение с четырёх — на 1
+    float dy = !on_ground && pos.y < y0 ? y0 - pos.y : 0.0f;
+    if (flying || in_water || creative) { fall_ = 0.0f; for (int i = 0; i < FALL_TICK; i++) fall_hist_[i] = 0.0f; }
+    else fall_ += dy;
     if (on_ground && !was_ground) {
-        int dmg = (int)(fall_ - SAFE_FALL + 0.999f);
-        if (dmg > 0) damage(dmg);
+        float h = fall_;                                // этот шаг (dy = 0) и тик перед ним не считаются
+        for (int i = 0; i < FALL_TICK; i++) h -= fall_hist_[i];
+        if (!flying && !in_water && !creative) {
+            float over = h - SAFE_FALL;
+            int dmg = over > 0.0f ? (int)over + (over > (float)(int)over ? 1 : 0) : 0;   // ceil, как в Minecraft
+            if (dmg > 0) damage(dmg);
+        }
         fall_ = 0.0f;
+        for (int i = 0; i < FALL_TICK; i++) fall_hist_[i] = 0.0f;
+    } else {
+        fall_hist_[fall_i_] = dy;
+        fall_i_ = (fall_i_ + 1) % FALL_TICK;
     }
     if (flying && on_ground) flying = false;                     // приземлились
 }

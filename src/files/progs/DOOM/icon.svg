@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- DOOM: классический огненно-металлический щит с буквой D -->
+  <rect x="2" y="2" width="20" height="20" rx="3" fill="#180A08" stroke="#E04018" stroke-width="1.6"/>
+  <path d="M5.5 5.5 H13.5 L18.5 9.5 V15.5 L13.5 19 H5.5 Z" fill="#C82814" stroke="#FFAE20" stroke-width="1.4"/>
+  <path d="M9 8.5 H12.8 L15 10.6 V14.2 L12.8 16 H9 Z" fill="#180A08"/>
+  <rect x="5" y="18.2" width="14" height="1.8" rx="0.6" fill="#FF7A18"/>
+</svg>

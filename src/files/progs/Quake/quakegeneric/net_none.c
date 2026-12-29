@@ -21,6 +21,19 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "net_loop.h"
 
+extern int       UDP_Init(void);
+extern void      UDP_Listen(qboolean state);
+extern void      UDP_SearchForHosts(qboolean xmit);
+extern qsocket_t *UDP_Connect(char *host);
+extern qsocket_t *UDP_CheckNewConnections(void);
+extern int       UDP_QGetMessage(qsocket_t *sock);
+extern int       UDP_QSendMessage(qsocket_t *sock, sizebuf_t *data);
+extern int       UDP_SendUnreliableMessage(qsocket_t *sock, sizebuf_t *data);
+extern qboolean  UDP_CanSendMessage(qsocket_t *sock);
+extern qboolean  UDP_CanSendUnreliableMessage(qsocket_t *sock);
+extern void      UDP_Close(qsocket_t *sock);
+extern void      UDP_Shutdown(void);
+
 net_driver_t net_drivers[MAX_NET_DRIVERS] =
 {
 	{
@@ -38,9 +51,25 @@ net_driver_t net_drivers[MAX_NET_DRIVERS] =
 	Loop_CanSendUnreliableMessage,
 	Loop_Close,
 	Loop_Shutdown
+	},
+	{
+	"overOS UDP",
+	false,
+	UDP_Init,
+	UDP_Listen,
+	UDP_SearchForHosts,
+	UDP_Connect,
+	UDP_CheckNewConnections,
+	UDP_QGetMessage,
+	UDP_QSendMessage,
+	UDP_SendUnreliableMessage,
+	UDP_CanSendMessage,
+	UDP_CanSendUnreliableMessage,
+	UDP_Close,
+	UDP_Shutdown
 	}
 };
-int net_numdrivers = 1;
+int net_numdrivers = 2;
 
 net_landriver_t	net_landrivers[MAX_NET_DRIVERS];
 int net_numlandrivers = 0;

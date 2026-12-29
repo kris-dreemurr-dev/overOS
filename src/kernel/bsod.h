@@ -17,6 +17,12 @@ void show_bsod(const char* reason, uint32_t error_code, int exc_no, uint64_t fau
 void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, uint64_t fault_cs,
                           uint64_t* rip_slot);
 
+// Программа упала (Ring 3, на основном или рабочем ядре): строка в консоль и
+// уведомление на рабочем столе — файл, смещение, исключение, адрес. Без него
+// убитая сбоем программа просто исчезала: код выхода отрицательный, а окно
+// ошибки рабочий стол показывает только для положительного.
+void crash_report(uint64_t pid, int exc_no, uint64_t rip, uint64_t cr2, int worker);
+
 // Безопасная проба MSR: см. комментарий в bsod.c
 extern volatile int g_msr_probe;
 extern volatile int g_msr_fault;

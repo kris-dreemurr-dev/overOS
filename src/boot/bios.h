@@ -24,6 +24,8 @@ void     bios_hide_cursor(void);
 void     bios_sleep_us(uint32_t us);
 uint16_t bios_vbe(uint16_t ax, uint16_t bx, uint16_t cx, void *buf);   /* INT 10h, AX=4Fxx; ES:DI = buf */
 uint16_t far_read16(uint16_t seg, uint16_t off);
+int      bios_key_ready(void);                      /* INT 16h AH=01: 1 — в буфере есть клавиша */
+uint16_t bios_vbe_ddc(uint8_t bl, void *buf);        /* INT 10h AX=4F15: DDC/EDID */
 void     halt_forever(void) __attribute__((noreturn));
 
 #else  /* ----- настоящий BIOS ----- */
@@ -94,6 +96,27 @@ static inline uint16_t far_read16(uint16_t seg, uint16_t off)
                       "popw %%es"
                       : "=&r"(v) : "r"(seg), "r"((uint32_t)off) : "memory");
     return v;
+}
+
+/* INT 16h AH=01: ZF = 1 — клавиш нет; клавиша остаётся в буфере */
+static inline int bios_key_ready(void)
+{
+    uint16_t ax = 0x0100;
+    uint8_t none;
+    __asm__ volatile ("int $0x16\n\tsetz %1" : "+a"(ax), "=qm"(none) : : "memory", "cc");
+    return !none;
+}
+
+/* VBE/DDC: BL=0 — есть ли DDC, BL=1 — прочитать блок EDID 0 (128 байт) в ES:DI.
+ * CX = 0 (контроллер), DX = 0 (номер блока) — обязательные входы */
+static inline uint16_t bios_vbe_ddc(uint8_t bl, void *buf)
+{
+    uint32_t ax = 0x4F15, b = bl, c = 0, d = 0, s;
+    uint32_t di = (uint32_t)(uintptr_t)buf;
+    __asm__ volatile ("int $0x10"
+                      : "+a"(ax), "+b"(b), "+c"(c), "+d"(d), "=S"(s), "+D"(di)
+                      : : "memory", "cc");
+    return (uint16_t)ax;
 }
 
 static inline void halt_forever(void)

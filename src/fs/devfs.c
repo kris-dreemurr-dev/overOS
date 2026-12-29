@@ -253,18 +253,27 @@ static vfs_ops_t g_zero_ops = { .read = dev_zero_read, .write = dev_null_write }
 // Каталог устройств
 static vfs_node_t g_dev_nodes[6];
 
+// Узел устройства: поля по одному. Составной литерал на весь узел (в нём путь
+// на OV_PATH_MAX байт) компилятор превращает в вызов memset, которого в ядре нет
+static void dev_node(int i, const char* name, vfs_ops_t* ops) {
+    vfs_node_t* n = &g_dev_nodes[i];
+    int k = 0;
+    while (name[k] && k < (int)sizeof(n->name) - 1) { n->name[k] = name[k]; k++; }
+    n->name[k] = '\0';
+    n->type = VFS_CHARDEVICE;
+    n->size = 0;
+    n->flags = 0;
+    n->ops = ops;
+    n->internal = 0;
+}
+
 void devfs_init(void) {
-    // /dev/tty
-    g_dev_nodes[0] = (vfs_node_t){ .name = "tty", .type = VFS_CHARDEVICE, .ops = &g_tty_ops };
-    // /dev/fb0
-    g_dev_nodes[1] = (vfs_node_t){ .name = "fb0", .type = VFS_CHARDEVICE, .ops = &g_fb_ops };
-    // /dev/null
-    g_dev_nodes[2] = (vfs_node_t){ .name = "null", .type = VFS_CHARDEVICE, .ops = &g_null_ops };
-    // /dev/zero
-    g_dev_nodes[3] = (vfs_node_t){ .name = "zero", .type = VFS_CHARDEVICE, .ops = &g_zero_ops };
-    // /dev/stdin, stdout, stderr (псевдонимы tty)
-    g_dev_nodes[4] = (vfs_node_t){ .name = "stdin",  .type = VFS_CHARDEVICE, .ops = &g_tty_ops };
-    g_dev_nodes[5] = (vfs_node_t){ .name = "stdout", .type = VFS_CHARDEVICE, .ops = &g_tty_ops };
+    dev_node(0, "tty", &g_tty_ops);
+    dev_node(1, "fb0", &g_fb_ops);
+    dev_node(2, "null", &g_null_ops);
+    dev_node(3, "zero", &g_zero_ops);
+    dev_node(4, "stdin", &g_tty_ops);       // псевдонимы tty
+    dev_node(5, "stdout", &g_tty_ops);
 }
 
 static int kstrcmp(const char* s1, const char* s2) {

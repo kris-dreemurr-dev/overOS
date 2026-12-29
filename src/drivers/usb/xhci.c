@@ -412,8 +412,8 @@ int xhci_wait_transfer(int slot, int dci, uint64_t trb_phys, xhci_trb_t* out, ui
 
 // Управляющий запрос по нулевой точке (IN). Возвращает число принятых байт
 // или <0. Буфер — страница DMA, её даёт вызывающий.
-static int xhci_control_in(xhci_dev_t* d, uint8_t rtype, uint8_t req, uint16_t value,
-                           uint16_t index, uint16_t len, uint64_t buf_phys) {
+int xhci_control_in(xhci_dev_t* d, uint8_t rtype, uint8_t req, uint16_t value,
+                    uint16_t index, uint16_t len, uint64_t buf_phys) {
     uint64_t setup = (uint64_t)rtype | ((uint64_t)req << 8) | ((uint64_t)value << 16) |
                      ((uint64_t)index << 32) | ((uint64_t)len << 48);
 
@@ -490,6 +490,7 @@ static void parse_config(xhci_dev_t* d, const uint8_t* cfg, int len) {
                 in_hid->iface = cfg[i + 2];
                 in_hid->proto = cfg[i + 7];
                 in_hid->ep = 0;
+                in_hid->rdesc_len = 0;
             }
         } else if (dtype == 5 && dlen >= 7 && in_msc) {   // Endpoint
             uint8_t addr = cfg[i + 2], attr = cfg[i + 3];
@@ -497,6 +498,10 @@ static void parse_config(xhci_dev_t* d, const uint8_t* cfg, int len) {
                 if (addr & 0x80) d->ep_in = addr & 0x0F;
                 else             d->ep_out = addr & 0x0F;
             }
+        } else if (dtype == 0x21 && dlen >= 9 && in_hid) {   // HID: длина дескриптора отчёта
+            for (int k = 0; k < cfg[i + 5] && 6 + 3 * k + 2 < dlen; k++)
+                if (cfg[i + 6 + 3 * k] == 0x22)
+                    in_hid->rdesc_len = (uint16_t)(cfg[i + 7 + 3 * k] | (cfg[i + 8 + 3 * k] << 8));
         } else if (dtype == 5 && dlen >= 7 && in_hid && !in_hid->ep) {
             uint8_t addr = cfg[i + 2], attr = cfg[i + 3];
             if ((attr & 3) == 3 && (addr & 0x80)) {   // interrupt IN — отсюда идут отчёты
