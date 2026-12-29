@@ -1030,7 +1030,7 @@ int ext2_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char*
     for (uint32_t g = 0; g < ngroups; g++) {
         uint32_t g_start = g * bpg;
         uint32_t g_blks  = (g == ngroups - 1) ? (nblks - g_start) : bpg;
-        uint32_t meta_off = (g == 0) ? 2 : 0; // в группе 0: блок 0 (SB), блок 1 (BGDT)
+        uint32_t meta_off = 2; // резерв 2 блока в начале каждой группы (совместимо с Linux ext4_check_descriptors!)
         uint32_t bbm = g_start + meta_off;
         uint32_t ibm = bbm + 1;
         uint32_t itb = ibm + 1;
@@ -1043,10 +1043,11 @@ int ext2_format(int disk, uint32_t part_lba, uint32_t total_sectors, const char*
         for (uint32_t i = g_blks; i < bpg; i++) s_bm_buf[i >> 3] |= (uint8_t)(1U << (i & 7));
         blk_write(disk, part_lba + bbm * spb, spb, s_bm_buf);
 
-        // Битмап inode
+        // Битмап inode (хвост за ipg заполняем 0xFF — требование Linux e2fsck/ext4)
         e2_zero(s_bm_buf, blk_sz);
         uint32_t used_inos = (g == 0) ? 10 : 0; // inode 1..10 заняты (включая root=2)
         for (uint32_t i = 0; i < used_inos; i++) s_bm_buf[i >> 3] |= (uint8_t)(1U << (i & 7));
+        for (uint32_t i = ipg / 8; i < blk_sz; i++) s_bm_buf[i] = 0xFF;
         blk_write(disk, part_lba + ibm * spb, spb, s_bm_buf);
 
         // Обнуляем таблицу inode крупными чанками по 8 блоков (32 КБ) — в 8 раз меньше USB-транзакций
