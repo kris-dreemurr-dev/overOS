@@ -344,6 +344,7 @@ void sched_dump_tasks(void) {
 }
 
 task_t* sched_get_current_task(void) {
+    if (smp_on_ap()) return (task_t*)smp_ap_current_task();
     return current_task;
 }
 
@@ -616,6 +617,16 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
         *(uint32_t*)parent_tidptr = (uint32_t)t->pid;
     if ((flags & 0x01000000ULL) && child_tidptr && vmm_user_range_ok(child_tidptr, 4))
         *(uint32_t*)child_tidptr = (uint32_t)t->pid;
+
+    // Stage 2 SMP: пробуем отдать Linux-поток на свободное рабочее ядро (AP)!
+    // Если все AP заняты — поток спокойно пойдёт в Round-Robin на BSP.
+    int ap_idx = smp_start_linux_thread(t, t->cr3, t->fs_base, regs_frame, child_stack, (int)t->pid);
+    if (ap_idx >= 0) {
+        t->state = TASK_SLEEPING; // BSP-планировщик не трогает поток, пока он бежит на AP
+        t->wait_flags = 0;
+        sched_enqueue_task(t);
+        return t;
+    }
 
     // Копируем кадр регистров родителя на вершину ядерного стека потока
     uint64_t* stk = (uint64_t*)((uintptr_t)stack + PROC_KSTACK_SIZE);

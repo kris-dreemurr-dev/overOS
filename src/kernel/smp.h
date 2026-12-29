@@ -76,4 +76,13 @@ static inline int smp_on_ap(void) {
 // Вход с рабочего ядра: исключение (не возвращается)
 void smp_ap_exception(uint64_t* frame);
 
+// Stage 2 SMP: запуск Linux-потоков (CLONE_THREAD) на свободных рабочих ядрах
+int   smp_start_linux_thread(void* task, uint64_t cr3, uint64_t fs_base,
+                             const void* regs_frame, uint64_t child_stack, int pid);
+void* smp_ap_current_task(void);
+void  smp_ap_linux_exit(void);
+int   smp_ap_futex_wait(uint64_t uaddr, uint32_t expected, int timeout_ms);
+int   smp_wake_futex_aps(uint64_t cr3, uint64_t uaddr, int max_wake);
+void  smp_ap_sleep_ms(uint32_t ms);
+
 #endif

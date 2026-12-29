@@ -1866,16 +1866,29 @@ static tss64_t kernel_tss;
 uint64_t g_kernel_rsp0 = 0;
 uint64_t g_linux_user_rsp = 0;
 
+// Stage 2 SMP: per-CPU область для атомарного входа в x86_64 `syscall` через swapgs
+typedef struct {
+    uint64_t kernel_rsp0;    // offset 0
+    uint64_t user_rsp_tmp;   // offset 8
+    uint64_t _pad[6];        // 64-byte cacheline aligned (без false sharing между ядрами!)
+} __attribute__((aligned(64))) cpu_local_t;
+
+static cpu_local_t g_cpu_local[SMP_MAX + 1];
+
 // Обработчик инструкции x86_64 `syscall` (Linux POSIX ABI).
 // На входе CPU: RCX=user RIP, R11=user RFLAGS, IF=0 (FMASK), RSP всё ещё юзерский.
+// Используем 5-инструкционную атомарную секцию swapgs..swapgs (под IF=0), поэтому
+// GS_BASE/KERNEL_GS_BASE никогда не рассинхронизируются при switch_to/int 0x80!
 __attribute__((naked)) static void linux_syscall_entry(void) {
     __asm__ volatile (
-        "movq %rsp, g_linux_user_rsp(%rip)\n\t"
-        "movq g_kernel_rsp0(%rip), %rsp\n\t"
-
-        // Строим стандартный кадр iretq (User SS=0x23, RSP, RFLAGS, CS=0x1B, RIP)
+        "swapgs\n\t"
+        "movq %rsp, %gs:8\n\t"
+        "movq %gs:0, %rsp\n\t"
         "pushq $0x23\n\t"
-        "pushq g_linux_user_rsp(%rip)\n\t"
+        "pushq %gs:8\n\t"
+        "swapgs\n\t"
+
+        // Достраиваем стандартный кадр iretq (RFLAGS, CS=0x1B, RIP)
         "pushq %r11\n\t"
         "pushq $0x1B\n\t"
         "pushq %rcx\n\t"
@@ -1927,7 +1940,16 @@ __attribute__((naked)) static void linux_syscall_entry(void) {
     );
 }
 
-static void init_linux_syscall_msr(void) {
+void init_linux_syscall_msr_cpu(int cpu_idx, uint64_t rsp0) {
+    if (cpu_idx < 0 || cpu_idx > SMP_MAX) cpu_idx = 0;
+    g_cpu_local[cpu_idx].kernel_rsp0 = rsp0;
+    uint64_t kgs = (uint64_t)(uintptr_t)&g_cpu_local[cpu_idx];
+    // IA32_GS_BASE (0xC0000101) = 0, IA32_KERNEL_GS_BASE (0xC0000102) = &g_cpu_local[cpu_idx]
+    __asm__ volatile("wrmsr" :: "c"(0xC0000101U), "a"(0U), "d"(0U));
+    __asm__ volatile("wrmsr" :: "c"(0xC0000102U),
+                     "a"((uint32_t)(kgs & 0xFFFFFFFFULL)),
+                     "d"((uint32_t)(kgs >> 32)));
+
     // Включаем EFER.SCE (бит 0 в MSR 0xC0000080)
     uint32_t lo, hi;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080U));
@@ -1945,6 +1967,10 @@ static void init_linux_syscall_msr(void) {
 
     // FMASK (0xC0000084): сбрасываем IF (0x200) и DF (0x400) на входе в syscall
     __asm__ volatile("wrmsr" :: "c"(0xC0000084U), "a"(0x00000600U), "d"(0U));
+}
+
+static void init_linux_syscall_msr(void) {
+    init_linux_syscall_msr_cpu(0, g_kernel_rsp0);
 }
 
 extern void timer_isr_asm(void); // Обработчик таймера PIT/IRQ0 (interrupts.asm) — нужен ниже для idt64[32]
@@ -2110,12 +2136,14 @@ void set_tss_rsp0(uint64_t rsp0) {
     if (rsp0) {
         kernel_tss.rsp0 = rsp0;
         g_kernel_rsp0 = rsp0;
+        g_cpu_local[0].kernel_rsp0 = rsp0;
     }
 }
 
 void reset_tss_to_default(void) {
     kernel_tss.rsp0 = (uint64_t)kernel_interrupt_stack + sizeof(kernel_interrupt_stack);
     g_kernel_rsp0 = kernel_tss.rsp0;
+    g_cpu_local[0].kernel_rsp0 = kernel_tss.rsp0;
 }
 
 __attribute__((naked)) int run_in_user_mode(void (*entry_point)(void), void* user_stack_top) {

@@ -13,6 +13,7 @@
 
 #include "linux_abi.h"
 #include "sched.h"
+#include "smp.h"
 #include "ipc.h"
 #include "tty.h"
 #include "../fs/vfs.h"
@@ -81,6 +82,16 @@ typedef struct {
 } futex_waiter_t;
 static futex_waiter_t s_futex_waiters[FUTEX_MAX_WAITERS];
 
+static volatile int s_linux_bkl = 0;
+static inline void linux_bkl_lock(void) {
+    while (__atomic_test_and_set(&s_linux_bkl, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+static inline void linux_bkl_unlock(void) {
+    __atomic_clear(&s_linux_bkl, __ATOMIC_RELEASE);
+}
+
 static int futex_wake_addr(uint64_t cr3, uint64_t uaddr, int max_wake) {
     int woken = 0;
     for (int i = 0; i < FUTEX_MAX_WAITERS && woken < max_wake; i++) {
@@ -93,6 +104,9 @@ static int futex_wake_addr(uint64_t cr3, uint64_t uaddr, int max_wake) {
                 woken++;
             }
         }
+    }
+    if (woken < max_wake) {
+        woken += smp_wake_futex_aps(cr3, uaddr, max_wake - woken);
     }
     return woken;
 }
@@ -1091,7 +1105,67 @@ static int64_t lsys_fstat(task_t* me, int fd, void* out) {
     return -L_EBADF;
 }
 
+static int64_t linux_syscall_dispatch_inner(linux_regs_t* r);
+
 int64_t linux_syscall_dispatch(linux_regs_t* r) {
+    int on_ap = smp_on_ap();
+    uint64_t nr = r->rax;
+    task_t* me = sched_get_current_task();
+
+    // Stage 2 SMP: быстрые lock-free / AP-нативные сисколлы (не держат BKL!)
+    if (on_ap) {
+        if (nr == 24) { __asm__ volatile("pause" ::: "memory"); return 0; } // sched_yield
+        if (nr == 39) return me ? (int64_t)task_tgid(me) : 1;               // getpid
+        if (nr == 186) return me ? (int64_t)me->pid : 1;                    // gettid
+        if (nr == 60) { // exit(code) потока на AP
+            if (me && me->clear_tid_addr && vmm_user_range_ok(me->clear_tid_addr, 4)) {
+                *(volatile uint32_t*)me->clear_tid_addr = 0;
+                linux_bkl_lock();
+                futex_wake_addr(me->cr3, me->clear_tid_addr, 1);
+                linux_bkl_unlock();
+            }
+            smp_ap_linux_exit();
+            return 0;
+        }
+        if (nr == 202) { // futex на AP: WAIT/WAKE без удержания BKL во время сна!
+            int op = (int)(r->rsi & 0x7F);
+            if (op == 0 || op == 9) {
+                int tms = -1;
+                if (r->r10 && vmm_user_range_ok(r->r10, sizeof(linux_timespec_t))) {
+                    const linux_timespec_t* ts = (const linux_timespec_t*)r->r10;
+                    tms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
+                    if (tms < 1) tms = 1;
+                }
+                return smp_ap_futex_wait(r->rdi, (uint32_t)r->rdx, tms);
+            }
+            if (op == 1 || op == 10) {
+                linux_bkl_lock();
+                int w = futex_wake_addr(me ? me->cr3 : 0, r->rdi, (int)r->rdx);
+                linux_bkl_unlock();
+                return w;
+            }
+        }
+        if (nr == 35 && vmm_user_range_ok(r->rdi, sizeof(linux_timespec_t))) { // nanosleep на AP
+            const linux_timespec_t* ts = (const linux_timespec_t*)r->rdi;
+            uint64_t ms = (uint64_t)(ts->tv_sec > 0 ? ts->tv_sec : 0) * 1000ULL +
+                          (uint64_t)(ts->tv_nsec > 0 ? ts->tv_nsec : 0) / 1000000ULL;
+            if (ms > 0) smp_ap_sleep_ms((uint32_t)(ms > 10000 ? 10000 : ms));
+            return 0;
+        }
+    }
+
+    // Остальные сисколлы сериализуем через BKL, когда AP-потоки могут бежать параллельно.
+    // ВАЖНО: блокирующие сисколлы и exit/exit_group не должны держать BKL!
+    int need_bkl = (smp_online() > 0) &&
+                   (nr != 60 && nr != 231) &&
+                   (on_ap || (nr != 7 && nr != 35 && nr != 61 && nr != 202 && nr != 230 && nr != 232 && nr != 281));
+    if (need_bkl) linux_bkl_lock();
+    int64_t ret = linux_syscall_dispatch_inner(r);
+    if (need_bkl) linux_bkl_unlock();
+    return ret;
+}
+
+static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
     task_t* me = sched_get_current_task();
     uint64_t nr = r->rax;
     uint64_t a1 = r->rdi, a2 = r->rsi, a3 = r->rdx;
@@ -2174,11 +2248,14 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return 0;
         }
 
-        case 204: { // sched_getaffinity(pid, cpusetsize, mask)
+        case 204: { // sched_getaffinity(pid, cpusetsize, mask) — сообщаем все доступные ядра (BSP + AP)!
             if (!a3 || a2 < 8 || !vmm_user_range_ok(a3, a2)) return -L_EFAULT;
             uint8_t* m = (uint8_t*)a3;
             for (uint64_t i = 0; i < a2; i++) m[i] = 0;
-            m[0] = 1; // 1 CPU online
+            int ncpus = 1 + smp_online();
+            if (ncpus > 64) ncpus = 64;
+            uint64_t mask = (ncpus >= 64) ? ~0ULL : ((1ULL << ncpus) - 1ULL);
+            *(uint64_t*)m = mask;
             return 8;
         }
 

@@ -63,6 +63,10 @@ typedef struct {
     uint32_t          apic_id;
     uint64_t          online_tsc;
     volatile uint64_t idle_tsc;
+    int               is_linux_thread;   // 1 = Linux CLONE_THREAD поток на этом AP
+    void*             linux_task;        // task_t* потока на этом AP
+    uint64_t          fs_base;           // IA32_FS_BASE потока
+    uint64_t          linux_regs[20];    // кадр linux_regs_t для старта через iretq
     uint64_t          gdt[7] __attribute__((aligned(16)));
     smp_tss_t         tss __attribute__((aligned(16)));
 } smp_cpu_t;
@@ -169,6 +173,10 @@ __attribute__((noreturn)) void ap_idle(int idx) {
     c->wait_addr = 0;
     c->cr3 = 0;
     c->owner_pid = 0;
+    c->is_linux_thread = 0;
+    c->linux_task = 0;
+    c->fs_base = 0;
+    wrmsr(0xC0000100U, 0);
     c->flush_ack = c->flush_req;
     c->stop = 0;
     if (was == CPU_RUNNING || was == CPU_ASSIGNED) __atomic_sub_fetch(&s_running, 1, __ATOMIC_SEQ_CST);
@@ -187,6 +195,23 @@ __attribute__((noreturn)) void ap_idle(int idx) {
     // Чистое FPU/SSE: прошлый рабочий мог быть из другого процесса
     uint32_t mxcsr = 0x1F80;
     __asm__ volatile ("fninit; ldmxcsr %0" : : "m"(mxcsr));
+
+    if (c->is_linux_thread) {
+        wrmsr(0xC0000100U, c->fs_base);
+        // Копируем 20 слов linux_regs_t на вершину стека AP и входим в Ring 3
+        uint64_t top = (uint64_t)smp_ap_stacks[idx] + SMP_AP_STACK;
+        uint64_t* sp = (uint64_t*)(top - 20 * 8);
+        for (int i = 0; i < 20; i++) sp[i] = c->linux_regs[i];
+        __asm__ volatile (
+            "mov %0, %%rsp\n\t"
+            "pop %%r15\n\t pop %%r14\n\t pop %%r13\n\t pop %%r12\n\t"
+            "pop %%r11\n\t pop %%r10\n\t pop %%r9\n\t pop %%r8\n\t"
+            "pop %%rdi\n\t pop %%rsi\n\t pop %%rdx\n\t pop %%rcx\n\t"
+            "pop %%rbx\n\t pop %%rax\n\t pop %%rbp\n\t"
+            "iretq\n\t"
+            : : "r"(sp) : "memory");
+        __builtin_unreachable();
+    }
     __asm__ volatile (
         "mov %0, %%rdi\n\t"
         "pushq $0x23\n\t"           // SS Ring 3
@@ -239,10 +264,15 @@ __attribute__((naked)) static void smp_spurious_stub(void) {
     __asm__ volatile ("iretq");
 }
 
-// Исключение на рабочем ядре: падает только программа (её снимет smp_poll на
-// основном ядре), само рабочее возвращается в простой
+// Исключение на рабочем ядре: для Linux-потока сначала пробуем доставить POSIX-сигнал!
 void smp_ap_exception(uint64_t* frame) {
     smp_cpu_t* c = this_cpu();
+    if (c->is_linux_thread && (frame[18] & 3) == 3) {
+        extern int linux_signal_deliver_exception(uint64_t* exc_frame, int exc_no, uint64_t cr2);
+        uint64_t cr2 = 0;
+        if ((int)frame[15] == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        if (linux_signal_deliver_exception(frame, (int)frame[15], cr2)) return;
+    }
     c->fault_vec = (int)frame[15];
     c->fault_rip = frame[17];
     __asm__ volatile ("mov %%cr2, %0" : "=r"(c->fault_cr2));
@@ -321,6 +351,8 @@ void ap_main(int idx) {
     extern void cpu_enable_avx_ap(void);
     cpu_enable_avx_ap();                  // XCR0: AVX программам и на этом ядре
     wrmsr(0x277, s_pat);                  // тот же PAT, что у основного (WC для экрана)
+    extern void init_linux_syscall_msr_cpu(int cpu_idx, uint64_t rsp0);
+    init_linux_syscall_msr_cpu(idx + 1, top); // x86_64 `syscall` для Linux-потоков на этом AP!
 
     if (s_x2apic) {
         uint64_t b = rdmsr(0x1B);
@@ -558,4 +590,90 @@ uint64_t smp_bsp_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, in
             return (uint64_t)-1;
     }
     return (uint64_t)-1;
+}
+
+// ---------------------------------------------------------------- Stage 2: Linux CLONE_THREAD на AP
+int smp_start_linux_thread(void* task, uint64_t cr3, uint64_t fs_base,
+                           const void* regs_frame, uint64_t child_stack, int pid) {
+    if (s_online <= 0 || !task || !cr3 || !regs_frame || !child_stack) return -1;
+    for (int i = 0; i < SMP_MAX; i++) {
+        smp_cpu_t* c = &s_cpu[i];
+        if (c->state != CPU_IDLE || !cas(&c->state, CPU_IDLE, CPU_CLAIMED)) continue;
+        c->is_linux_thread = 1;
+        c->linux_task = task;
+        c->fs_base = fs_base;
+        c->owner_pid = pid;
+        c->cr3 = cr3;
+        c->stop = 0;
+        c->fault = 0;
+        const uint64_t* src = (const uint64_t*)regs_frame;
+        for (int k = 0; k < 20; k++) c->linux_regs[k] = src[k];
+        c->linux_regs[13] = 0;           // RAX = 0 в новом потоке
+        c->linux_regs[17] |= 0x200ULL;   // IF = 1 в Ring 3
+        c->linux_regs[18] = child_stack; // User RSP
+        __atomic_add_fetch(&s_running, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&c->state, CPU_ASSIGNED, __ATOMIC_SEQ_CST);
+        ipi(c);
+        return i;
+    }
+    return -1;
+}
+
+void* smp_ap_current_task(void) {
+    return this_cpu()->linux_task;
+}
+
+void smp_ap_linux_exit(void) {
+    smp_cpu_t* c = this_cpu();
+    task_t* th = (task_t*)c->linux_task;
+    if (th) {
+        th->exit_code = 0;
+        __atomic_store_n(&th->state, TASK_ZOMBIE, __ATOMIC_SEQ_CST);
+    }
+    ap_abandon(c);
+}
+
+int smp_ap_futex_wait(uint64_t uaddr, uint32_t expected, int timeout_ms) {
+    smp_cpu_t* c = this_cpu();
+    if (!vmm_user_range_ok(uaddr, 4)) return -14;
+    volatile uint32_t* p = (volatile uint32_t*)uaddr;
+    if (*p != expected) return -11; // EAGAIN
+    __atomic_store_n(&c->wait_addr, uaddr, __ATOMIC_SEQ_CST);
+    uint64_t dl = timeout_ms > 0 ? tsc_deadline((uint32_t)timeout_ms) : 0;
+    while (*p == expected) {
+        if (c->stop) ap_abandon(c);
+        if (dl && rdtsc() >= dl) { c->wait_addr = 0; return -110; } // ETIMEDOUT
+        if (dl) {
+            cpu_pause();
+        } else {
+            uint64_t t = rdtsc();
+            __asm__ volatile ("sti; hlt; cli" ::: "memory");
+            c->idle_tsc += rdtsc() - t;
+        }
+    }
+    c->wait_addr = 0;
+    return 0;
+}
+
+int smp_wake_futex_aps(uint64_t cr3, uint64_t uaddr, int max_wake) {
+    if (!s_running || !cr3 || max_wake <= 0) return 0;
+    __asm__ volatile ("mfence" ::: "memory");
+    int woken = 0;
+    for (int i = 0; i < SMP_MAX && woken < max_wake; i++) {
+        smp_cpu_t* c = &s_cpu[i];
+        if (c->state == CPU_RUNNING && c->cr3 == cr3 && c->wait_addr == uaddr) {
+            ipi(c);
+            woken++;
+        }
+    }
+    return woken;
+}
+
+void smp_ap_sleep_ms(uint32_t ms) {
+    smp_cpu_t* c = this_cpu();
+    uint64_t dl = tsc_deadline(ms);
+    while (rdtsc() < dl) {
+        if (c->stop) ap_abandon(c);
+        cpu_pause();
+    }
 }

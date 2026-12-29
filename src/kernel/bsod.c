@@ -402,8 +402,9 @@ void handle_cpu_exception(int exc_no, uint64_t fault_eip, uint64_t fault_esp, ui
 }
 
 void default_exception_handler(uint64_t* frame) {
-    // Сбой на рабочем ядре — дело его программы, не ядра ОС (smp.c)
-    if (smp_on_ap()) smp_ap_exception(frame);
+    // Сбой на рабочем ядре — дело его программы, не ядра ОС (smp.c).
+    // Если smp_ap_exception доставил POSIX-сигнал Linux-потоку, просто возвращаемся в iretq!
+    if (smp_on_ap()) { smp_ap_exception(frame); return; }
 
     // Извлекаем данные из кадра прерывания, сформированного в interrupts.asm
     int      exc_no    = (int)frame[15];
