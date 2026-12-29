@@ -566,6 +566,10 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	        mcopy -i $@ $(SRC_DIR)/posix_apps/green_triangle.elf ::desprogs/green_triangle.elf; \
 	        mcopy -i $@ $(SRC_DIR)/posix_apps/green_triangle.elf ::programs/green_triangle.elf; \
 	    fi; \
+	    if [ -f "$(SRC_DIR)/posix_apps/overgram/overgram.elf" ]; then \
+	        mcopy -i $@ $(SRC_DIR)/posix_apps/overgram/overgram.elf ::desprogs/overgram.elf; \
+	        mcopy -i $@ $(SRC_DIR)/posix_apps/overgram/overgram.elf ::cmd/bin/overgram.elf; \
+	    fi; \
 	    if [ -f "$(OVCRAFT_PRG)" ] && [ -f "$(OVCRAFT_LL)" ]; then \
 	        mmd -i $@ ::desprogs/overCraft; \
 	        mcopy -i $@ $(OVCRAFT_PRG) ::desprogs/overCraft/ovcraft.prg; \

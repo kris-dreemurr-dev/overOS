@@ -1,9 +1,10 @@
 // =============================================================================
 // linux_wayland.c — транслятор нативного бинарного протокола Wayland (wayland +
-// xdg-shell) в оконный протокол overOS (desktop.prg / wproto.h).
+// xdg-shell + wl_seat/wl_pointer/wl_keyboard + wl_output) в оконный протокол
+// overOS (desktop.prg / wproto.h).
 //
-// Благодаря этому один и тот же Linux x86_64 ELF-бинарник, говорящий по
-// стандартному UNIX-сокету Wayland, открывает окно и на Linux (CachyOS),
+// Один и тот же Linux x86_64 ELF-бинарник, говорящий по стандартному UNIX-сокету
+// Wayland, открывает интерактивное окно (с мышью и клавиатурой) и на Linux,
 // и внутри рабочего стола overOS.
 // =============================================================================
 
@@ -14,17 +15,22 @@
 #include <stdint.h>
 
 extern uint32_t timer_ticks;
+extern uint16_t screen_width;
+extern uint16_t screen_height;
 
 #define WL_MAX_CONNS   8
 #define WL_MAX_POOLS   8
 #define WL_MAX_BUFS    16
-#define WL_RX_CAP      4096
+#define WL_RX_CAP      8192
 #define WL_TX_CAP      4096
 
 // Имена глобальных объектов реестра
-#define GNAME_COMPOSITOR 1
-#define GNAME_SHM        2
-#define GNAME_XDG_WM     3
+#define GNAME_COMPOSITOR    1
+#define GNAME_SHM           2
+#define GNAME_XDG_WM        3
+#define GNAME_SEAT          4
+#define GNAME_OUTPUT        5
+#define GNAME_SUBCOMPOSITOR 6
 
 typedef struct {
     uint32_t id;
@@ -51,12 +57,21 @@ typedef struct {
     uint32_t compositor_id;
     uint32_t shm_obj_id;
     uint32_t xdg_wm_id;
+    uint32_t seat_id;
+    uint32_t output_id;
+    uint32_t pointer_id;
+    uint32_t keyboard_id;
     uint32_t surface_id;
     uint32_t xdg_surf_id;
     uint32_t toplevel_id;
     uint32_t pending_buf_id;
     uint32_t frame_cb_id;
+    uint32_t serial;
     int      configured;
+    int      pointer_inside;
+    int      kbd_focused;
+    int32_t  last_buttons;
+    int32_t  last_mods;
 
     char     title[64];
 
@@ -134,6 +149,40 @@ static void emit_callback_done(wl_conn_t* c, uint32_t cb_id, uint32_t data) {
     out_push_u32(c, cb_id);
 }
 
+static void emit_output_info(wl_conn_t* c, uint32_t out_id) {
+    const char* make  = "overOS";
+    const char* model = "VBE-LFB";
+    uint32_t ml1 = (wl_strlen(make) + 1 + 3U) & ~3U;
+    uint32_t ml2 = (wl_strlen(model) + 1 + 3U) & ~3U;
+    uint16_t gsz = (uint16_t)(8 + 20 + 4 + ml1 + 4 + ml2 + 4);
+    // wl_output.geometry (op 0)
+    emit_event_hdr(c, out_id, 0, gsz);
+    out_push_u32(c, 0);   // x
+    out_push_u32(c, 0);   // y
+    out_push_u32(c, 340); // physical_width mm
+    out_push_u32(c, 210); // physical_height mm
+    out_push_u32(c, 0);   // subpixel unknown
+    out_push_str(c, make);
+    out_push_str(c, model);
+    out_push_u32(c, 0);   // transform normal
+
+    // wl_output.mode (op 1): flags=CURRENT|PREFERRED(3), w, h, refresh=60000 mHz
+    uint32_t w = screen_width ? screen_width : 1280;
+    uint32_t h = screen_height ? screen_height : 800;
+    emit_event_hdr(c, out_id, 1, 24);
+    out_push_u32(c, 3);
+    out_push_u32(c, w);
+    out_push_u32(c, h);
+    out_push_u32(c, 60000);
+
+    // wl_output.scale (op 3): factor = 1
+    emit_event_hdr(c, out_id, 3, 12);
+    out_push_u32(c, 1);
+
+    // wl_output.done (op 2)
+    emit_event_hdr(c, out_id, 2, 8);
+}
+
 static void emit_xdg_configure(wl_conn_t* c) {
     if (!c->xdg_surf_id || !c->toplevel_id || c->configured) return;
     c->configured = 1;
@@ -141,10 +190,10 @@ static void emit_xdg_configure(wl_conn_t* c) {
     emit_event_hdr(c, c->toplevel_id, 0, 20);
     out_push_u32(c, 0);
     out_push_u32(c, 0);
-    out_push_u32(c, 0); // длина массива states = 0
-    // xdg_surface.configure(serial=1) — op 0, 12 байт
+    out_push_u32(c, 0);
+    // xdg_surface.configure(serial) — op 0, 12 байт
     emit_event_hdr(c, c->xdg_surf_id, 0, 12);
-    out_push_u32(c, 1);
+    out_push_u32(c, ++c->serial);
 }
 
 static wl_pool_t* find_pool(wl_conn_t* c, uint32_t id) {
@@ -165,6 +214,24 @@ static int pop_shm_id(wl_conn_t* c) {
     for (int i = 1; i < c->in_shm_cnt; i++) c->in_shms[i - 1] = c->in_shms[i];
     c->in_shm_cnt--;
     return id;
+}
+
+static uint32_t scancode_to_evdev(int32_t sc) {
+    if (sc & 0x100) {
+        switch (sc & 0x7F) {
+            case 0x48: return 103; // KEY_UP
+            case 0x50: return 108; // KEY_DOWN
+            case 0x4B: return 105; // KEY_LEFT
+            case 0x4D: return 106; // KEY_RIGHT
+            case 0x47: return 102; // KEY_HOME
+            case 0x4F: return 107; // KEY_END
+            case 0x53: return 111; // KEY_DELETE
+            case 0x49: return 104; // KEY_PAGEUP
+            case 0x51: return 109; // KEY_PAGEDOWN
+            default:   return (uint32_t)(sc & 0x7F);
+        }
+    }
+    return (uint32_t)(sc & 0x7F);
 }
 
 static void handle_commit(task_t* me, wl_conn_t* c) {
@@ -194,9 +261,12 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
 
         if (ipc_send(me, c->desktop_pid, &cr, sizeof(cr)) == 0) {
             ipc_msg_t rep;
-            if (ipc_recv(me, &rep, 1000) > 0 && rep.len >= sizeof(wp_created_t)) {
-                const wp_created_t* r = (const wp_created_t*)rep.data;
-                if (r->type == WP_CREATED) c->win_id = r->win;
+            for (int tries = 0; tries < 8 && c->win_id < 0; tries++) {
+                if (ipc_recv(me, &rep, 500) <= 0) break;
+                if (rep.len >= sizeof(wp_created_t)) {
+                    const wp_created_t* r = (const wp_created_t*)rep.data;
+                    if (r->type == WP_CREATED) { c->win_id = r->win; break; }
+                }
             }
         }
     }
@@ -209,7 +279,7 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
         ipc_send(me, c->desktop_pid, &cm, sizeof(cm));
     }
 
-    // Сигналим клиенту wl_buffer.release (op 0), что буфер можно переиспользовать
+    // Сигналим клиенту wl_buffer.release (op 0)
     emit_event_hdr(c, b->id, 0, 8);
 }
 
@@ -223,9 +293,12 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             emit_callback_done(c, w[0], 0);
         } else if (op == 1 && pay_len >= 4) { // get_registry(registry)
             c->registry_id = w[0];
-            emit_global(c, GNAME_COMPOSITOR, "wl_compositor", 4);
-            emit_global(c, GNAME_SHM,        "wl_shm",        1);
-            emit_global(c, GNAME_XDG_WM,     "xdg_wm_base",   2);
+            emit_global(c, GNAME_COMPOSITOR,    "wl_compositor",    4);
+            emit_global(c, GNAME_SHM,           "wl_shm",           1);
+            emit_global(c, GNAME_XDG_WM,        "xdg_wm_base",      2);
+            emit_global(c, GNAME_SEAT,          "wl_seat",          5);
+            emit_global(c, GNAME_OUTPUT,        "wl_output",        2);
+            emit_global(c, GNAME_SUBCOMPOSITOR, "wl_subcompositor", 1);
         }
         return;
     }
@@ -240,12 +313,36 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             if (name == GNAME_COMPOSITOR) c->compositor_id = new_id;
             else if (name == GNAME_SHM) {
                 c->shm_obj_id = new_id;
-                // wl_shm.format(ARGB8888=0), wl_shm.format(XRGB8888=1)
-                emit_event_hdr(c, new_id, 0, 12); out_push_u32(c, 0);
-                emit_event_hdr(c, new_id, 0, 12); out_push_u32(c, 1);
+                emit_event_hdr(c, new_id, 0, 12); out_push_u32(c, 0); // ARGB8888
+                emit_event_hdr(c, new_id, 0, 12); out_push_u32(c, 1); // XRGB8888
             } else if (name == GNAME_XDG_WM) {
                 c->xdg_wm_id = new_id;
+            } else if (name == GNAME_SEAT) {
+                c->seat_id = new_id;
+                // wl_seat.capabilities (op 0): POINTER(1) | KEYBOARD(2)
+                emit_event_hdr(c, new_id, 0, 12);
+                out_push_u32(c, 3);
+                // wl_seat.name (op 1): "seat0"
+                emit_event_hdr(c, new_id, 1, 20);
+                out_push_str(c, "seat0");
+            } else if (name == GNAME_OUTPUT) {
+                c->output_id = new_id;
+                emit_output_info(c, new_id);
             }
+        }
+        return;
+    }
+
+    // wl_seat
+    if (obj == c->seat_id) {
+        if (op == 0 && pay_len >= 4) { // get_pointer(id)
+            c->pointer_id = w[0];
+        } else if (op == 1 && pay_len >= 4) { // get_keyboard(id)
+            c->keyboard_id = w[0];
+            // wl_keyboard.repeat_info (op 5): rate=25, delay=400
+            emit_event_hdr(c, c->keyboard_id, 5, 16);
+            out_push_u32(c, 25);
+            out_push_u32(c, 400);
         }
         return;
     }
@@ -349,16 +446,107 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
 static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
     ipc_msg_t m;
     while (ipc_recv(me, &m, wait_ms) > 0) {
-        wait_ms = 0; // остальные забираем без ожидания
+        wait_ms = 0;
         if (m.len < 4) continue;
         uint32_t type = *(const uint32_t*)m.data;
+        uint32_t now  = timer_ticks;
+
         if (type == WP_EV_CLOSE && c->toplevel_id) {
-            // xdg_toplevel.close() — op 1, 8 байт
-            emit_event_hdr(c, c->toplevel_id, 1, 8);
+            emit_event_hdr(c, c->toplevel_id, 1, 8); // xdg_toplevel.close
         } else if (type == WP_FRAME_DONE && c->frame_cb_id) {
             uint32_t cb = c->frame_cb_id;
             c->frame_cb_id = 0;
-            emit_callback_done(c, cb, timer_ticks);
+            emit_callback_done(c, cb, now);
+        } else if (type == WP_EV_MOUSE && m.len >= sizeof(wp_mouse_t) && c->pointer_id && c->surface_id) {
+            const wp_mouse_t* ev = (const wp_mouse_t*)m.data;
+            uint32_t fx = (uint32_t)(ev->x << 8);
+            uint32_t fy = (uint32_t)(ev->y << 8);
+            if (ev->kind == WP_MOUSE_LEAVE) {
+                if (c->pointer_inside) {
+                    emit_event_hdr(c, c->pointer_id, 1, 16); // wl_pointer.leave
+                    out_push_u32(c, ++c->serial);
+                    out_push_u32(c, c->surface_id);
+                    c->pointer_inside = 0;
+                }
+            } else {
+                if (!c->pointer_inside) {
+                    emit_event_hdr(c, c->pointer_id, 0, 24); // wl_pointer.enter
+                    out_push_u32(c, ++c->serial);
+                    out_push_u32(c, c->surface_id);
+                    out_push_u32(c, fx);
+                    out_push_u32(c, fy);
+                    c->pointer_inside = 1;
+                }
+                if (ev->kind == WP_MOUSE_MOVE) {
+                    emit_event_hdr(c, c->pointer_id, 2, 20); // wl_pointer.motion
+                    out_push_u32(c, now);
+                    out_push_u32(c, fx);
+                    out_push_u32(c, fy);
+                }
+                // Кнопки мыши (BTN_LEFT=272, BTN_RIGHT=273, BTN_MIDDLE=274)
+                int32_t diff = ev->buttons ^ c->last_buttons;
+                static const uint32_t btn_codes[3] = { 272, 273, 274 };
+                for (int b = 0; b < 3; b++) {
+                    if (diff & (1 << b)) {
+                        emit_event_hdr(c, c->pointer_id, 3, 24); // wl_pointer.button
+                        out_push_u32(c, ++c->serial);
+                        out_push_u32(c, now);
+                        out_push_u32(c, btn_codes[b]);
+                        out_push_u32(c, (ev->buttons & (1 << b)) ? 1U : 0U);
+                    }
+                }
+                c->last_buttons = ev->buttons;
+            }
+            emit_event_hdr(c, c->pointer_id, 5, 8); // wl_pointer.frame
+        } else if (type == WP_EV_SCROLL && m.len >= sizeof(wp_scroll_t) && c->pointer_id) {
+            const wp_scroll_t* ev = (const wp_scroll_t*)m.data;
+            emit_event_hdr(c, c->pointer_id, 4, 20); // wl_pointer.axis
+            out_push_u32(c, now);
+            out_push_u32(c, 0); // vertical
+            out_push_u32(c, (uint32_t)((ev->clicks * 15) << 8));
+            emit_event_hdr(c, c->pointer_id, 5, 8);  // wl_pointer.frame
+        } else if (type == WP_EV_FOCUS && m.len >= sizeof(wp_focus_t) && c->keyboard_id && c->surface_id) {
+            const wp_focus_t* ev = (const wp_focus_t*)m.data;
+            if (ev->focused && !c->kbd_focused) {
+                emit_event_hdr(c, c->keyboard_id, 1, 20); // wl_keyboard.enter
+                out_push_u32(c, ++c->serial);
+                out_push_u32(c, c->surface_id);
+                out_push_u32(c, 0); // keys array len = 0
+                c->kbd_focused = 1;
+            } else if (!ev->focused && c->kbd_focused) {
+                emit_event_hdr(c, c->keyboard_id, 2, 16); // wl_keyboard.leave
+                out_push_u32(c, ++c->serial);
+                out_push_u32(c, c->surface_id);
+                c->kbd_focused = 0;
+            }
+        } else if (type == WP_EV_KEY && m.len >= sizeof(wp_key_t) && c->keyboard_id && c->surface_id) {
+            const wp_key_t* ev = (const wp_key_t*)m.data;
+            if (!c->kbd_focused) {
+                emit_event_hdr(c, c->keyboard_id, 1, 20); // wl_keyboard.enter
+                out_push_u32(c, ++c->serial);
+                out_push_u32(c, c->surface_id);
+                out_push_u32(c, 0);
+                c->kbd_focused = 1;
+            }
+            uint32_t key = scancode_to_evdev(ev->scancode);
+            emit_event_hdr(c, c->keyboard_id, 3, 24); // wl_keyboard.key
+            out_push_u32(c, ++c->serial);
+            out_push_u32(c, now);
+            out_push_u32(c, key);
+            out_push_u32(c, ev->pressed ? 1U : 0U);
+            if (ev->mods != c->last_mods) {
+                c->last_mods = ev->mods;
+                uint32_t dep = 0;
+                if (ev->mods & WP_MOD_SHIFT) dep |= 1U;
+                if (ev->mods & WP_MOD_CTRL)  dep |= 4U;
+                if (ev->mods & WP_MOD_ALT)   dep |= 8U;
+                emit_event_hdr(c, c->keyboard_id, 4, 28); // wl_keyboard.modifiers
+                out_push_u32(c, ++c->serial);
+                out_push_u32(c, dep);
+                out_push_u32(c, 0);
+                out_push_u32(c, 0);
+                out_push_u32(c, 0);
+            }
         }
     }
 }
@@ -413,7 +601,6 @@ int64_t wl_bridge_write(task_t* me, int handle, const uint8_t* data, uint64_t le
     wl_copy(c->in_buf + c->in_len, data, take);
     c->in_len += (uint32_t)take;
 
-    // Разбираем все полные Wayland-сообщения из потока
     uint32_t pos = 0;
     while (pos + 8 <= c->in_len) {
         uint32_t obj = *(const uint32_t*)(c->in_buf + pos);

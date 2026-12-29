@@ -24,6 +24,106 @@ extern uint32_t timer_ticks;
 extern void sched_sleep_ms(uint32_t ms);
 extern void kputs(const char* str, uint32_t color);
 extern void flush_dirty(void);
+extern int64_t drv_udp_call(uint64_t op, uint64_t arg1, uint64_t arg2);
+extern uint8_t inb(uint16_t port);
+extern void    outb(uint16_t port, uint8_t val);
+
+static uint8_t cmos_read_reg(uint8_t reg) {
+    outb(0x70, reg);
+    return inb(0x71);
+}
+static uint8_t bcd_to_bin(uint8_t v) { return (uint8_t)((v & 0x0F) + ((v >> 4) * 10)); }
+
+static int64_t rtc_unix_time(void) {
+    uint8_t sec = cmos_read_reg(0x00), min = cmos_read_reg(0x02), hr = cmos_read_reg(0x04);
+    uint8_t day = cmos_read_reg(0x07), mon = cmos_read_reg(0x08), yr = cmos_read_reg(0x09);
+    uint8_t regb = cmos_read_reg(0x0B);
+    if (!(regb & 0x04)) {
+        sec = bcd_to_bin(sec); min = bcd_to_bin(min); hr = bcd_to_bin(hr & 0x7F);
+        day = bcd_to_bin(day); mon = bcd_to_bin(mon); yr = bcd_to_bin(yr);
+    }
+    int y = 2000 + (int)yr;
+    static const int mdays[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    int64_t days = 0;
+    for (int yy = 1970; yy < y; yy++)
+        days += ((yy % 4 == 0 && yy % 100 != 0) || (yy % 400 == 0)) ? 366 : 365;
+    int leap = ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0));
+    for (int mm = 1; mm < (int)mon && mm <= 12; mm++)
+        days += mdays[mm - 1] + (mm == 2 && leap ? 1 : 0);
+    if (day > 0) days += (int64_t)(day - 1);
+    return days * 86400LL + (int64_t)hr * 3600LL + (int64_t)min * 60LL + (int64_t)sec;
+}
+
+static inline int task_tgid(task_t* t) {
+    if (!t) return 0;
+    return (int)(t->tgid ? t->tgid : t->pid);
+}
+
+static inline int64_t net_drv_call(uint64_t op, uint64_t a1, uint64_t a2) {
+    __asm__ volatile("sti");
+    int64_t r = drv_udp_call(op, a1, a2);
+    __asm__ volatile("cli");
+    return r;
+}
+
+static inline uint16_t bswap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+static inline uint32_t bswap32(uint32_t v) {
+    return ((v & 0xFFU) << 24) | ((v & 0xFF00U) << 8) | ((v >> 8) & 0xFF00U) | ((v >> 24) & 0xFFU);
+}
+
+// --- Очередь ожидания futex ---
+#define FUTEX_MAX_WAITERS 32
+typedef struct {
+    int      used;
+    uint64_t cr3;
+    uint64_t uaddr;
+    task_t*  task;
+} futex_waiter_t;
+static futex_waiter_t s_futex_waiters[FUTEX_MAX_WAITERS];
+
+static int futex_wake_addr(uint64_t cr3, uint64_t uaddr, int max_wake) {
+    int woken = 0;
+    for (int i = 0; i < FUTEX_MAX_WAITERS && woken < max_wake; i++) {
+        if (s_futex_waiters[i].used && s_futex_waiters[i].cr3 == cr3 && s_futex_waiters[i].uaddr == uaddr) {
+            task_t* t = s_futex_waiters[i].task;
+            s_futex_waiters[i].used = 0;
+            if (t && t->state == TASK_SLEEPING) {
+                t->wait_flags = 0;
+                t->state = TASK_READY;
+                woken++;
+            }
+        }
+    }
+    return woken;
+}
+
+static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int timeout_ms) {
+    if (!vmm_user_range_ok(uaddr, 4)) return -14;
+    if (*(volatile uint32_t*)uaddr != expected) return -11; // EAGAIN
+    int slot = -1;
+    for (int i = 0; i < FUTEX_MAX_WAITERS; i++) {
+        if (!s_futex_waiters[i].used) { slot = i; break; }
+    }
+    if (slot < 0) { sched_sleep_ms(1); return 0; }
+
+    s_futex_waiters[slot].used  = 1;
+    s_futex_waiters[slot].cr3   = me->cr3;
+    s_futex_waiters[slot].uaddr = uaddr;
+    s_futex_waiters[slot].task  = me;
+
+    uint32_t start = timer_ticks;
+    while (s_futex_waiters[slot].used) {
+        if (*(volatile uint32_t*)uaddr != expected) break;
+        if (timeout_ms >= 0 && (int32_t)(timer_ticks - start) >= timeout_ms) break;
+        me->wake_tick  = timer_ticks + 5;
+        me->wait_flags = WAIT_TIMER;
+        me->state      = TASK_SLEEPING;
+        sched_yield();
+        me->wait_flags = 0;
+    }
+    s_futex_waiters[slot].used = 0;
+    return 0;
+}
 
 // Linux errno (отрицательные возвраты сисколлов)
 #define L_ENOENT       2
@@ -52,6 +152,8 @@ enum {
     LFD_PIPE_W  = 4,
     LFD_EVENTFD = 5,
     LFD_EPOLL   = 6,
+    LFD_TCP     = 7,
+    LFD_UDP     = 8,
 };
 
 typedef struct {
@@ -76,6 +178,9 @@ typedef struct {
     uint64_t     size;       // LFD_MEMFD
     int          wl_handle;  // LFD_WLSOCK (-1 до connect)
     int          pipe_idx;   // LFD_PIPE_R / LFD_PIPE_W
+    int          net_idx;    // LFD_TCP / LFD_UDP индекс в net.drv (-1 до connect/open)
+    uint32_t     peer_ip;    // LFD_TCP / LFD_UDP (host-order)
+    uint16_t     peer_port;
     uint64_t     ev_counter; // LFD_EVENTFD
     int          nonblock;
     int          ep_count;
@@ -140,6 +245,9 @@ static linux_fd_t* lfd_alloc(int pid, int kind) {
             s_lfds[i].size       = 0;
             s_lfds[i].wl_handle  = -1;
             s_lfds[i].pipe_idx   = -1;
+            s_lfds[i].net_idx    = -1;
+            s_lfds[i].peer_ip    = 0;
+            s_lfds[i].peer_port  = 0;
             s_lfds[i].ev_counter = 0;
             s_lfds[i].nonblock   = 0;
             s_lfds[i].ep_count   = 0;
@@ -153,6 +261,12 @@ static void lfd_free(struct task* me, linux_fd_t* s) {
     if (!s || !s->used) return;
     if (s->kind == LFD_WLSOCK && s->wl_handle >= 0) {
         wl_bridge_close(s->wl_handle);
+    }
+    if (s->kind == LFD_TCP && s->net_idx >= 0) {
+        net_drv_call(13 /* OV_TCP_CLOSE */, (uint64_t)s->net_idx, 0);
+    }
+    if (s->kind == LFD_UDP && s->net_idx >= 0) {
+        net_drv_call(2 /* OV_UDP_CLOSE */, (uint64_t)s->net_idx, 0);
     }
     if (s->kind == LFD_MEMFD && s->shm_id >= 0 && me) {
         shm_destroy(me, s->shm_id);
@@ -295,16 +409,61 @@ typedef struct {
     char     sun_path[108];
 } linux_sockaddr_un_t;
 
+typedef struct {
+    uint16_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    uint8_t  sin_zero[8];
+} __attribute__((packed)) linux_sockaddr_in_t;
+
+typedef struct {
+    uint32_t ip;
+    uint16_t port;
+    uint16_t len;
+    uint8_t  data[1472];
+} __attribute__((packed)) drv_udp_pkt_t;
+
 // --- Реализация Linux-сисколлов ---
 static int64_t lsys_read(task_t* me, int fd, void* buf, uint64_t count) {
     if (!buf && count) return -L_EFAULT;
     if (count && !vmm_user_range_ok((uint64_t)buf, count)) return -L_EFAULT;
     if (fd >= LINUX_FD_BASE) {
-        linux_fd_t* s = lfd_find((int)me->pid, fd);
+        linux_fd_t* s = lfd_find(task_tgid(me), fd);
         if (!s) return -L_EBADF;
         if (s->kind == LFD_WLSOCK) {
             if (s->wl_handle < 0) return -L_ECONNREFUSED;
             return wl_bridge_read(me, s->wl_handle, (uint8_t*)buf, count, s->nonblock);
+        }
+        if (s->kind == LFD_TCP) {
+            if (s->net_idx < 0) return -L_ECONNREFUSED;
+            if (count == 0) return 0;
+            uint32_t cap = count > 65536 ? 65536 : (uint32_t)count;
+            uint32_t start = timer_ticks;
+            for (;;) {
+                int64_t r = net_drv_call(12 /* OV_TCP_RECV */,
+                                         ((uint64_t)(uint32_t)s->net_idx << 32) | cap, (uint64_t)buf);
+                if (r > 0) return r;
+                if (r < 0) return 0; // EOF / соединение закрыто
+                if (s->nonblock) return -L_EAGAIN;
+                if ((int32_t)(timer_ticks - start) >= 10000) return -L_EAGAIN;
+                sched_sleep_ms(5);
+            }
+        }
+        if (s->kind == LFD_UDP) {
+            if (s->net_idx < 0) return -L_EINVAL;
+            static drv_udp_pkt_t pkt;
+            uint32_t start = timer_ticks;
+            for (;;) {
+                int64_t r = net_drv_call(4 /* OV_UDP_RECV */, (uint64_t)s->net_idx, (uint64_t)&pkt);
+                if (r > 0) {
+                    uint64_t n = (uint64_t)r < count ? (uint64_t)r : count;
+                    for (uint64_t i = 0; i < n; i++) ((uint8_t*)buf)[i] = pkt.data[i];
+                    return (int64_t)n;
+                }
+                if (s->nonblock) return -L_EAGAIN;
+                if ((int32_t)(timer_ticks - start) >= 5000) return -L_EAGAIN;
+                sched_sleep_ms(5);
+            }
         }
         if (s->kind == LFD_PIPE_R && s->pipe_idx >= 0) {
             linux_pipe_t* p = &s_pipes[s->pipe_idx];
@@ -335,11 +494,26 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
     if (!buf && count) return -L_EFAULT;
     if (count && !vmm_user_range_ok((uint64_t)buf, count)) return -L_EFAULT;
     if (fd >= LINUX_FD_BASE) {
-        linux_fd_t* s = lfd_find((int)me->pid, fd);
+        linux_fd_t* s = lfd_find(task_tgid(me), fd);
         if (!s) return -L_EBADF;
         if (s->kind == LFD_WLSOCK) {
             if (s->wl_handle < 0) return -L_ECONNREFUSED;
             return wl_bridge_write(me, s->wl_handle, (const uint8_t*)buf, count, NULL, 0);
+        }
+        if (s->kind == LFD_TCP) {
+            if (s->net_idx < 0) return -L_ECONNREFUSED;
+            uint32_t len = count > 65536 ? 65536 : (uint32_t)count;
+            int64_t r = net_drv_call(11 /* OV_TCP_SEND */,
+                                     ((uint64_t)(uint32_t)s->net_idx << 32) | len, (uint64_t)buf);
+            return r < 0 ? -L_ECONNREFUSED : r;
+        }
+        if (s->kind == LFD_UDP && s->net_idx >= 0 && s->peer_ip && s->peer_port) {
+            static drv_udp_pkt_t pkt;
+            uint32_t n = count > 1472 ? 1472 : (uint32_t)count;
+            pkt.ip = s->peer_ip; pkt.port = s->peer_port; pkt.len = (uint16_t)n;
+            for (uint32_t i = 0; i < n; i++) pkt.data[i] = ((const uint8_t*)buf)[i];
+            int64_t r = net_drv_call(3 /* OV_UDP_SEND */, (uint64_t)s->net_idx, (uint64_t)&pkt);
+            return r < 0 ? -L_EINVAL : r;
         }
         if (s->kind == LFD_PIPE_W && s->pipe_idx >= 0) {
             linux_pipe_t* p = &s_pipes[s->pipe_idx];
@@ -408,7 +582,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
 
     // 1. Отображение memfd -> shm_map()
     if (!is_anon && fd >= LINUX_FD_BASE) {
-        linux_fd_t* s = lfd_find((int)me->pid, (int)fd);
+        linux_fd_t* s = lfd_find(task_tgid(me), (int)fd);
         if (!s || s->kind != LFD_MEMFD || s->shm_id < 0) return -L_EBADF;
         uint64_t va = shm_map(me, s->shm_id);
         if (!va) return -L_ENOMEM;
@@ -424,7 +598,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
         if (base < 0x0000000100000000ULL || base + pages * 4096ULL > 0x00007FFFFFF00000ULL)
             return -L_EINVAL;
     } else {
-        base = alloc_anon_va((int)me->pid, pages * 4096ULL);
+        base = alloc_anon_va(task_tgid(me), pages * 4096ULL);
         if (!base) return -L_ENOMEM;
     }
 
@@ -464,7 +638,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
 static int64_t lsys_sendmsg(task_t* me, int fd, const linux_msghdr_t* msg, uint64_t flags) {
     (void)flags;
     if (!msg || !vmm_user_range_ok((uint64_t)msg, sizeof(linux_msghdr_t))) return -L_EFAULT;
-    linux_fd_t* s = lfd_find((int)me->pid, fd);
+    linux_fd_t* s = lfd_find(task_tgid(me), fd);
     if (!s || s->kind != LFD_WLSOCK) return -L_ENOTSOCK;
     if (s->wl_handle < 0) return -L_ECONNREFUSED;
 
@@ -481,7 +655,7 @@ static int64_t lsys_sendmsg(task_t* me, int fd, const linux_msghdr_t* msg, uint6
                 const int32_t* fds = (const int32_t*)((const uint8_t*)cm + sizeof(linux_cmsghdr_t));
                 uint64_t nf = data_len / sizeof(int32_t);
                 for (uint64_t k = 0; k < nf && n_shms < 8; k++) {
-                    linux_fd_t* mf = lfd_find((int)me->pid, fds[k]);
+                    linux_fd_t* mf = lfd_find(task_tgid(me), fds[k]);
                     shm_ids[n_shms++] = (mf && mf->kind == LFD_MEMFD) ? mf->shm_id : -1;
                 }
             }
@@ -513,7 +687,7 @@ static int64_t lsys_sendmsg(task_t* me, int fd, const linux_msghdr_t* msg, uint6
 
 static int64_t lsys_recvmsg(task_t* me, int fd, linux_msghdr_t* msg, uint64_t flags) {
     if (!msg || !vmm_user_range_ok((uint64_t)msg, sizeof(linux_msghdr_t))) return -L_EFAULT;
-    linux_fd_t* s = lfd_find((int)me->pid, fd);
+    linux_fd_t* s = lfd_find(task_tgid(me), fd);
     if (!s || s->kind != LFD_WLSOCK) return -L_ENOTSOCK;
     if (s->wl_handle < 0) return -L_ECONNREFUSED;
 
@@ -564,7 +738,7 @@ static int64_t lsys_fstat(task_t* me, int fd, void* out) {
         return 0;
     }
     if (fd >= LINUX_FD_BASE) {
-        linux_fd_t* s = lfd_find((int)me->pid, fd);
+        linux_fd_t* s = lfd_find(task_tgid(me), fd);
         if (!s) return -L_EBADF;
         fill_linux_stat(out, (uint64_t)(1000 + fd), 0100666, s->size);
         return 0;
@@ -591,7 +765,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
 
         case 3: // close
             if ((int)a1 >= LINUX_FD_BASE) {
-                linux_fd_t* s = lfd_find((int)me->pid, (int)a1);
+                linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
                 if (!s) return -L_EBADF;
                 lfd_free(me, s);
                 return 0;
@@ -623,7 +797,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             int ready = 0;
             for (uint64_t i = 0; i < nfds; i++) {
                 fds[i].revents = 0;
-                linux_fd_t* s = lfd_find((int)me->pid, fds[i].fd);
+                linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
                 if (s && lfd_is_readable(me, s, nfds == 1 ? timeout_ms : 0) > 0) {
                     fds[i].revents = 1; // POLLIN
                     ready++;
@@ -693,8 +867,8 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             int pidx = -1;
             for (int i = 0; i < 16; i++) if (!s_pipes[i].used) { pidx = i; break; }
             if (pidx < 0) return -L_EMFILE;
-            linux_fd_t* fr = lfd_alloc((int)me->pid, LFD_PIPE_R);
-            linux_fd_t* fw = lfd_alloc((int)me->pid, LFD_PIPE_W);
+            linux_fd_t* fr = lfd_alloc(task_tgid(me), LFD_PIPE_R);
+            linux_fd_t* fw = lfd_alloc(task_tgid(me), LFD_PIPE_W);
             if (!fr || !fw) {
                 if (fr) lfd_free(me, fr);
                 if (fw) lfd_free(me, fw);
@@ -752,35 +926,154 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return 0;
         }
 
-        case 39: // getpid
+        case 230: { // clock_nanosleep(clk_id, flags, req, rem) — используется glibc sleep()/usleep()
+            if (!vmm_user_range_ok(a3, sizeof(linux_timespec_t))) return -L_EFAULT;
+            const linux_timespec_t* ts = (const linux_timespec_t*)a3;
+            uint64_t ms;
+            if (a2 & 1) { // TIMER_ABSTIME
+                int64_t now_s = (a1 == 0 || a1 == 5) ? rtc_unix_time() : (int64_t)(timer_ticks / 1000U);
+                int64_t diff = ts->tv_sec - now_s;
+                ms = diff > 0 ? (uint64_t)diff * 1000ULL : 10;
+            } else {
+                ms = (uint64_t)(ts->tv_sec > 0 ? ts->tv_sec : 0) * 1000ULL +
+                     (uint64_t)(ts->tv_nsec > 0 ? ts->tv_nsec : 0) / 1000000ULL;
+            }
+            if (ms == 0 && ts->tv_nsec > 0) ms = 1;
+            if (ms > 10000) ms = 10000;
+            if (ms > 0) sched_sleep_ms((uint32_t)ms);
+            return 0;
+        }
+
+        case 39: // getpid (возвращает TGID группы потоков)
+            return me ? (int64_t)task_tgid(me) : 1;
+
+        case 186: // gettid (идентификатор текущего потока)
             return me ? (int64_t)me->pid : 1;
 
+        case 56: { // clone(flags, child_stack, parent_tidptr, child_tidptr, tls)
+            uint64_t flags = a1, child_stack = a2, ptid = a3, ctid = a4, tls = a5;
+            if ((flags & 0x00010100ULL) == 0x00010100ULL && child_stack) { // CLONE_VM | CLONE_THREAD
+                task_t* th = sched_spawn_thread(r, child_stack, tls, ptid, ctid, flags);
+                return th ? (int64_t)th->pid : -L_ENOMEM;
+            }
+            return -L_ENOSYS;
+        }
+
         case 41: { // socket(domain, type, protocol)
-            if (a1 != 1) return -L_EAFNOSUPPORT; // AF_UNIX
-            linux_fd_t* s = lfd_alloc((int)me->pid, LFD_WLSOCK);
+            int stype = (int)(a2 & 0xFF);
+            int kind = LFD_NONE;
+            if (a1 == 1) kind = LFD_WLSOCK;                           // AF_UNIX
+            else if (a1 == 2 && stype == 1) kind = LFD_TCP;           // AF_INET + SOCK_STREAM
+            else if (a1 == 2 && stype == 2) kind = LFD_UDP;           // AF_INET + SOCK_DGRAM
+            else return -L_EAFNOSUPPORT;
+
+            linux_fd_t* s = lfd_alloc(task_tgid(me), kind);
             if (!s) return -L_EMFILE;
             if (a2 & 0x800) s->nonblock = 1; // SOCK_NONBLOCK
+            if (kind == LFD_UDP) {
+                s->net_idx = (int)net_drv_call(1 /* OV_UDP_OPEN */, 0, 0);
+            }
             return s->fd;
         }
 
         case 42: { // connect(fd, sockaddr, addrlen)
-            linux_fd_t* s = lfd_find((int)me->pid, (int)a1);
-            if (!s || s->kind != LFD_WLSOCK) return -L_ENOTSOCK;
-            if (a3 < 4 || a3 > sizeof(linux_sockaddr_un_t)) return -L_EINVAL;
-            if (!vmm_user_range_ok(a2, a3)) return -L_EFAULT;
-            const linux_sockaddr_un_t* sa = (const linux_sockaddr_un_t*)a2;
-            if (sa->sun_family != 1) return -L_EAFNOSUPPORT;
-            char path[112];
-            uint64_t plen = a3 - 2;
-            if (plen >= sizeof(path)) plen = sizeof(path) - 1;
-            for (uint64_t i = 0; i < plen; i++) path[i] = sa->sun_path[i];
-            path[plen] = '\0';
-            if (!str_contains(path, "wayland")) return -L_ECONNREFUSED;
-            int h = wl_bridge_open((int)me->pid);
-            if (h < 0) return -L_ECONNREFUSED;
-            s->wl_handle = h;
-            return 0;
+            linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
+            if (!s) return -L_ENOTSOCK;
+            if (s->kind == LFD_WLSOCK) {
+                if (a3 < 4 || a3 > sizeof(linux_sockaddr_un_t)) return -L_EINVAL;
+                if (!vmm_user_range_ok(a2, a3)) return -L_EFAULT;
+                const linux_sockaddr_un_t* sa = (const linux_sockaddr_un_t*)a2;
+                if (sa->sun_family != 1) return -L_EAFNOSUPPORT;
+                char path[112];
+                uint64_t plen = a3 - 2;
+                if (plen >= sizeof(path)) plen = sizeof(path) - 1;
+                for (uint64_t i = 0; i < plen; i++) path[i] = sa->sun_path[i];
+                path[plen] = '\0';
+                if (!str_contains(path, "wayland")) return -L_ECONNREFUSED;
+                int h = wl_bridge_open(task_tgid(me));
+                if (h < 0) return -L_ECONNREFUSED;
+                s->wl_handle = h;
+                return 0;
+            }
+            if (s->kind == LFD_TCP || s->kind == LFD_UDP) {
+                if (a3 < sizeof(linux_sockaddr_in_t) || !vmm_user_range_ok(a2, sizeof(linux_sockaddr_in_t)))
+                    return -L_EFAULT;
+                const linux_sockaddr_in_t* sa = (const linux_sockaddr_in_t*)a2;
+                if (sa->sin_family != 2) return -L_EAFNOSUPPORT;
+                uint32_t rip   = bswap32(sa->sin_addr);
+                uint16_t rport = bswap16(sa->sin_port);
+                s->peer_ip   = rip;
+                s->peer_port = rport;
+                if (s->kind == LFD_TCP) {
+                    int idx = (int)net_drv_call(10 /* OV_TCP_CONNECT */,
+                                                ((uint64_t)rip << 16) | rport, 0);
+                    if (idx < 0) return -L_ECONNREFUSED;
+                    s->net_idx = idx;
+                }
+                return 0;
+            }
+            return -L_ENOTSOCK;
         }
+
+        case 44: { // sendto(fd, buf, len, flags, dest_addr, addrlen)
+            linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
+            if (!s) return -L_ENOTSOCK;
+            if (a3 && !vmm_user_range_ok(a2, a3)) return -L_EFAULT;
+            if (s->kind == LFD_TCP) return lsys_write(me, (int)a1, (const void*)a2, a3);
+            if (s->kind == LFD_UDP && s->net_idx >= 0) {
+                uint32_t rip = s->peer_ip;
+                uint16_t rport = s->peer_port;
+                if (a5 && a6 >= sizeof(linux_sockaddr_in_t) && vmm_user_range_ok(a5, sizeof(linux_sockaddr_in_t))) {
+                    const linux_sockaddr_in_t* sa = (const linux_sockaddr_in_t*)a5;
+                    rip   = bswap32(sa->sin_addr);
+                    rport = bswap16(sa->sin_port);
+                }
+                static drv_udp_pkt_t pkt;
+                uint32_t n = a3 > 1472 ? 1472 : (uint32_t)a3;
+                pkt.ip = rip; pkt.port = rport; pkt.len = (uint16_t)n;
+                for (uint32_t i = 0; i < n; i++) pkt.data[i] = ((const uint8_t*)a2)[i];
+                int64_t rv = net_drv_call(3 /* OV_UDP_SEND */, (uint64_t)s->net_idx, (uint64_t)&pkt);
+                return rv < 0 ? -L_EINVAL : rv;
+            }
+            return -L_ENOTSOCK;
+        }
+
+        case 45: { // recvfrom(fd, buf, len, flags, src_addr, addrlen)
+            linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
+            if (!s) return -L_ENOTSOCK;
+            if (a3 && !vmm_user_range_ok(a2, a3)) return -L_EFAULT;
+            if (s->kind == LFD_TCP) return lsys_read(me, (int)a1, (void*)a2, a3);
+            if (s->kind == LFD_UDP && s->net_idx >= 0) {
+                static drv_udp_pkt_t pkt;
+                uint32_t start = timer_ticks;
+                int nonblock = (s->nonblock || (a4 & 0x40)) ? 1 : 0;
+                for (;;) {
+                    int64_t rv = net_drv_call(4 /* OV_UDP_RECV */, (uint64_t)s->net_idx, (uint64_t)&pkt);
+                    if (rv > 0) {
+                        uint64_t n = (uint64_t)rv < a3 ? (uint64_t)rv : a3;
+                        for (uint64_t i = 0; i < n; i++) ((uint8_t*)a2)[i] = pkt.data[i];
+                        if (a5 && vmm_user_range_ok(a5, sizeof(linux_sockaddr_in_t))) {
+                            linux_sockaddr_in_t* sa = (linux_sockaddr_in_t*)a5;
+                            bzero_local(sa, sizeof(*sa));
+                            sa->sin_family = 2;
+                            sa->sin_port   = bswap16(pkt.port);
+                            sa->sin_addr   = bswap32(pkt.ip);
+                        }
+                        return (int64_t)n;
+                    }
+                    if (nonblock) return -L_EAGAIN;
+                    if ((int32_t)(timer_ticks - start) >= 5000) return -L_EAGAIN;
+                    sched_sleep_ms(5);
+                }
+            }
+            return -L_ENOTSOCK;
+        }
+
+        case 48: // shutdown
+        case 49: // bind
+        case 54: // setsockopt
+        case 55: // getsockopt
+            return 0;
 
         case 46: // sendmsg
             return lsys_sendmsg(me, (int)a1, (const linux_msghdr_t*)a2, a3);
@@ -788,9 +1081,22 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 47: // recvmsg
             return lsys_recvmsg(me, (int)a1, (linux_msghdr_t*)a2, a3);
 
-        case 60:  // exit
-        case 231: // exit_group
+        case 60: { // exit(code) — завершает только текущий поток (+ CLONE_CHILD_CLEARTID для pthread_join)
+            if (me && me->clear_tid_addr && vmm_user_range_ok(me->clear_tid_addr, 4)) {
+                *(volatile uint32_t*)me->clear_tid_addr = 0;
+                futex_wake_addr(me->cr3, me->clear_tid_addr, 1);
+            }
             if (me && me->is_process) sched_exit_current((int)a1);
+            return 0;
+        }
+
+        case 231: { // exit_group(code) — завершает все потоки процесса
+            if (me) sched_kill_thread_group((uint64_t)task_tgid(me), me->pid);
+            if (me && me->is_process) sched_exit_current((int)a1);
+            return 0;
+        }
+
+        case 234: // tgkill(tgid, tid, sig)
             return 0;
 
         case 63: { // uname
@@ -811,11 +1117,11 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             int cmd = (int)a2;
             if (cmd == 1 || cmd == 2) return 0; // F_GETFD / F_SETFD
             if (cmd == 3) { // F_GETFL
-                linux_fd_t* s = lfd_find((int)me->pid, fd);
+                linux_fd_t* s = lfd_find(task_tgid(me), fd);
                 return (s && s->nonblock) ? 0x800 : 0;
             }
             if (cmd == 4) { // F_SETFL
-                linux_fd_t* s = lfd_find((int)me->pid, fd);
+                linux_fd_t* s = lfd_find(task_tgid(me), fd);
                 if (s) s->nonblock = (a3 & 0x800) ? 1 : 0;
                 return 0;
             }
@@ -823,7 +1129,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
 
         case 77: { // ftruncate(fd, length)
-            linux_fd_t* s = lfd_find((int)me->pid, (int)a1);
+            linux_fd_t* s = lfd_find(task_tgid(me), (int)a1);
             if (!s || s->kind != LFD_MEMFD) return -L_EBADF;
             if (a2 == 0 || a2 > SHM_MAX_SIZE) return -L_EINVAL;
             if (s->shm_id >= 0) shm_destroy(me, s->shm_id);
@@ -880,26 +1186,31 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return -L_EINVAL;
         }
 
-        case 202: { // futex(uaddr, op, val, ...) — базовый FUTEX_WAIT / FUTEX_WAKE
+        case 202: { // futex(uaddr, op, val, timeout, ...) — реальная очередь ожидания FUTEX_WAIT / FUTEX_WAKE
             int op = (int)(a2 & 0x7F);
-            if (op == 0) { // FUTEX_WAIT
-                if (!vmm_user_range_ok(a1, 4)) return -L_EFAULT;
-                if (*(volatile uint32_t*)a1 != (uint32_t)a3) return -L_EAGAIN;
-                sched_sleep_ms(1);
-                return 0;
+            if (op == 0 || op == 9) { // FUTEX_WAIT / FUTEX_WAIT_BITSET
+                int tms = -1;
+                if (a4 && vmm_user_range_ok(a4, sizeof(linux_timespec_t))) {
+                    const linux_timespec_t* ts = (const linux_timespec_t*)a4;
+                    tms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
+                    if (tms < 1) tms = 1;
+                }
+                return futex_wait_addr(me, a1, (uint32_t)a3, tms);
             }
-            if (op == 1) return 0; // FUTEX_WAKE
+            if (op == 1 || op == 10) { // FUTEX_WAKE / FUTEX_WAKE_BITSET
+                return futex_wake_addr(me->cr3, a1, (int)a3);
+            }
             return -L_ENOSYS;
         }
 
         case 213: // epoll_create
         case 291: { // epoll_create1
-            linux_fd_t* s = lfd_alloc((int)me->pid, LFD_EPOLL);
+            linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_EPOLL);
             return s ? s->fd : -L_EMFILE;
         }
 
         case 233: { // epoll_ctl(epfd, op, fd, event)
-            linux_fd_t* ep = lfd_find((int)me->pid, (int)a1);
+            linux_fd_t* ep = lfd_find(task_tgid(me), (int)a1);
             if (!ep || ep->kind != LFD_EPOLL) return -L_EBADF;
             int op = (int)a2, tfd = (int)a3;
             if (op == 1) { // EPOLL_CTL_ADD
@@ -939,7 +1250,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
 
         case 232: // epoll_wait(epfd, events, maxevents, timeout)
         case 281: { // epoll_pwait
-            linux_fd_t* ep = lfd_find((int)me->pid, (int)a1);
+            linux_fd_t* ep = lfd_find(task_tgid(me), (int)a1);
             if (!ep || ep->kind != LFD_EPOLL) return -L_EBADF;
             int maxev = (int)a3;
             int timeout_ms = (int)(int32_t)a4;
@@ -948,7 +1259,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             linux_epoll_event_t* out = (linux_epoll_event_t*)a2;
             int ready = 0;
             for (int i = 0; i < ep->ep_count && ready < maxev; i++) {
-                linux_fd_t* s = lfd_find((int)me->pid, ep->ep_items[i].fd);
+                linux_fd_t* s = lfd_find(task_tgid(me), ep->ep_items[i].fd);
                 if (s && lfd_is_readable(me, s, ep->ep_count == 1 ? timeout_ms : 0) > 0) {
                     out[ready].events = 1; // EPOLLIN
                     out[ready].data   = ep->ep_items[i].data;
@@ -964,13 +1275,23 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         case 218: // set_tid_address
             return me ? (int64_t)me->pid : 1;
 
+        case 201: { // time(tloc)
+            int64_t now = rtc_unix_time();
+            if (a1 && vmm_user_range_ok(a1, 8)) *(int64_t*)a1 = now;
+            return now;
+        }
+
         case 228: { // clock_gettime(clk_id, tp)
-            (void)a1;
             if (!vmm_user_range_ok(a2, sizeof(linux_timespec_t))) return -L_EFAULT;
             linux_timespec_t* ts = (linux_timespec_t*)a2;
             uint32_t t = timer_ticks;
-            ts->tv_sec  = (int64_t)(t / 1000U);
-            ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+            if (a1 == 0 || a1 == 5) { // CLOCK_REALTIME / CLOCK_REALTIME_COARSE
+                ts->tv_sec  = rtc_unix_time();
+                ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+            } else {                  // CLOCK_MONOTONIC / прочие
+                ts->tv_sec  = (int64_t)(t / 1000U);
+                ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+            }
             return 0;
         }
 
@@ -1001,13 +1322,45 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
             return ex ? 0 : -L_ENOENT;
         }
 
+        case 271: { // ppoll(fds, nfds, tmo_p, sigmask)
+            uint64_t nfds = a2;
+            int timeout_ms = 50;
+            if (a3 && vmm_user_range_ok(a3, sizeof(linux_timespec_t))) {
+                const linux_timespec_t* ts = (const linux_timespec_t*)a3;
+                timeout_ms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
+            }
+            if (nfds > 32) return -L_EINVAL;
+            if (nfds && !vmm_user_range_ok(a1, nfds * sizeof(linux_pollfd_t))) return -L_EFAULT;
+            linux_pollfd_t* fds = (linux_pollfd_t*)a1;
+            int ready = 0;
+            for (uint64_t i = 0; i < nfds; i++) {
+                fds[i].revents = 0;
+                linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
+                if (s && lfd_is_readable(me, s, nfds == 1 ? timeout_ms : 0) > 0) {
+                    fds[i].revents = 1;
+                    ready++;
+                }
+            }
+            if (ready == 0 && timeout_ms > 0 && nfds != 1) sched_sleep_ms((uint32_t)(timeout_ms > 50 ? 50 : timeout_ms));
+            return ready;
+        }
+
         case 273: // set_robust_list
-        case 302: // prlimit64
             return 0;
+
+        case 302: { // prlimit64(pid, resource, new_limit, old_limit)
+            if (a4 && vmm_user_range_ok(a4, 16)) {
+                uint64_t* ol = (uint64_t*)a4;
+                if (a2 == 3) { ol[0] = 2ULL * 1024 * 1024; ol[1] = 8ULL * 1024 * 1024; } // RLIMIT_STACK = 2MB (экономит RAM на потоках)
+                else if (a2 == 7) { ol[0] = 64; ol[1] = 64; }                            // RLIMIT_NOFILE
+                else { ol[0] = ~0ULL; ol[1] = ~0ULL; }
+            }
+            return 0;
+        }
 
         case 284: // eventfd
         case 290: { // eventfd2(initval, flags)
-            linux_fd_t* s = lfd_alloc((int)me->pid, LFD_EVENTFD);
+            linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_EVENTFD);
             if (!s) return -L_EMFILE;
             s->ev_counter = a1;
             if (nr == 290 && (a2 & 0x800)) s->nonblock = 1;
@@ -1028,7 +1381,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
 
         case 319: { // memfd_create(name, flags)
-            linux_fd_t* s = lfd_alloc((int)me->pid, LFD_MEMFD);
+            linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_MEMFD);
             if (!s) return -L_EMFILE;
             return s->fd;
         }

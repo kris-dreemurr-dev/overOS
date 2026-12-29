@@ -58,6 +58,9 @@ typedef struct task {
     int             uid;
     int             gid;
     uint64_t        fs_base;       // IA32_FS_BASE (MSR 0xC0000100) для TLS Linux-процессов/потоков
+    uint64_t        tgid;          // PID лидера группы потоков (0 -> совпадает с pid)
+    uint64_t        clear_tid_addr;// CLONE_CHILD_CLEARTID: обнулить и разбудить futex при exit()
+    uint8_t         is_thread;     // 1 = поток (CLONE_VM): разделяет CR3 с лидером, не освобождает его
 
     // Ожидание в TASK_SLEEPING: планировщик сам будит по времени и/или по сообщению IPC
     char            arg[OV_PATH_MAX];   // аргумент запуска (путь к файлу для notepad и т.п.), sys_get_arg
@@ -124,6 +127,9 @@ task_t* task_create_user_process(void (*entry_point)(void), uint64_t cr3_val, co
 void sched_start_process(task_t* t);   // пустить на выполнение созданный процесс
 task_t* sched_spawn_process(const char* name, uint64_t cr3, uint64_t mem_size,
                             uint64_t user_entry, uint64_t user_stack_top, uint64_t heap_start);
+task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
+                           uint64_t tls, uint64_t parent_tidptr, uint64_t child_tidptr, uint64_t flags);
+void    sched_kill_thread_group(uint64_t tgid, uint64_t except_pid);
 int     sched_wait_child(task_t* child);   // родитель спит до завершения; освобождает всё, возвращает код выхода
 
 // То же самое, но по PID (для sys_waitpid из Ring 3, где task_t* недоступен).

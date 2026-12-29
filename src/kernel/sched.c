@@ -63,6 +63,9 @@ static void task_init_um(task_t* t) {
     t->uid = 0;                        // ядро и его потоки — root
     t->gid = 0;
     t->fs_base = 0;
+    t->tgid = 0;
+    t->clear_tid_addr = 0;
+    t->is_thread = 0;
     t->cwd[0] = '/'; t->cwd[1] = '\0';
     for (int i = 0; i < MAX_FD; i++) t->fd_table[i] = NULL;
 }
@@ -539,6 +542,113 @@ task_t* sched_spawn_process(const char* name, uint64_t cr3, uint64_t mem_size,
     return t;
 }
 
+// Точка возврата для нового потока clone(CLONE_THREAD): снимает кадр linux_regs_t и уходит в Ring 3
+__attribute__((naked)) static void thread_child_resume(void) {
+    __asm__ volatile(
+        "pop %r15\n\t"
+        "pop %r14\n\t"
+        "pop %r13\n\t"
+        "pop %r12\n\t"
+        "pop %r11\n\t"
+        "pop %r10\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %rdi\n\t"
+        "pop %rsi\n\t"
+        "pop %rdx\n\t"
+        "pop %rcx\n\t"
+        "pop %rbx\n\t"
+        "pop %rax\n\t"
+        "pop %rbp\n\t"
+        "iretq\n\t"
+    );
+}
+
+task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
+                           uint64_t tls, uint64_t parent_tidptr, uint64_t child_tidptr, uint64_t flags) {
+    task_t* parent = current_task;
+    if (!parent || !regs_frame || !child_stack) return NULL;
+
+    task_t* t = (task_t*)pmm_alloc_page();
+    if (!t) return NULL;
+    void* kst_phys = pmm_alloc_pages(PROC_KSTACK_SIZE / 4096);
+    if (!kst_phys) { pmm_free_page(t); return NULL; }
+    void* stack = (void*)PHYS_TO_VIRT(kst_phys);
+
+    t->pid = next_pid++;
+    t->state = TASK_READY;
+    t->wait_flags = 0;
+    task_init_um(t);
+    kstrncpy(t->name, parent->name, 16);
+
+    t->parent = init_task; // поток-сирота: собирается сборщиком после завершения
+    t->tty_id = parent->tty_id;
+    t->cr3 = parent->cr3;  // разделяемое адресное пространство (CLONE_VM)
+    t->kstack_bottom = (uint64_t)stack;
+    t->mem_size = 4096 + PROC_KSTACK_SIZE;
+    t->heap_start = parent->heap_start;
+    t->heap_end = parent->heap_end;
+    t->is_process = 1;
+    t->is_thread = 1;
+    t->tgid = parent->tgid ? parent->tgid : parent->pid;
+    t->uid = parent->uid;
+    t->gid = parent->gid;
+    t->fs_base = (flags & 0x00080000ULL) ? tls : parent->fs_base; // CLONE_SETTLS
+    t->clear_tid_addr = (flags & 0x00200000ULL) ? child_tidptr : 0; // CLONE_CHILD_CLEARTID
+    kstrncpy(t->cwd, parent->cwd, sizeof(t->cwd));
+    kstrncpy(t->exe, parent->exe, sizeof(t->exe));
+
+    // Наследуем открытые файловые дескрипторы
+    for (int i = 0; i < MAX_FD; i++) {
+        if (parent->fd_table[i]) {
+            t->fd_table[i] = parent->fd_table[i];
+            t->fd_table[i]->ref_count++;
+        }
+    }
+
+    // Записываем TID в память пользователя по флагам CLONE_PARENT_SETTID / CLONE_CHILD_SETTID
+    if ((flags & 0x00100000ULL) && parent_tidptr && vmm_user_range_ok(parent_tidptr, 4))
+        *(uint32_t*)parent_tidptr = (uint32_t)t->pid;
+    if ((flags & 0x01000000ULL) && child_tidptr && vmm_user_range_ok(child_tidptr, 4))
+        *(uint32_t*)child_tidptr = (uint32_t)t->pid;
+
+    // Копируем кадр регистров родителя на вершину ядерного стека потока
+    uint64_t* stk = (uint64_t*)((uintptr_t)stack + PROC_KSTACK_SIZE);
+    t->kstack_top = (uint64_t)stk;
+    t->saved_krsp = t->kstack_top;
+    t->in_user = 1;
+
+    stk -= 20; // 20 слов linux_regs_t
+    const uint64_t* src = (const uint64_t*)regs_frame;
+    for (int i = 0; i < 20; i++) stk[i] = src[i];
+    stk[13] = 0;           // RAX = 0 в дочернем потоке
+    stk[18] = child_stack; // User RSP = новый стек потока
+
+    // Для switch_to: ret -> thread_child_resume, 6 callee-saved регистров = 0
+    *(--stk) = (uint64_t)thread_child_resume;
+    for (int r = 0; r < 6; r++) *(--stk) = 0;
+    t->rsp = (uint64_t)stk;
+
+    sched_enqueue_task(t);
+    return t;
+}
+
+void sched_kill_thread_group(uint64_t tgid, uint64_t except_pid) {
+    if (!tgid || !task_list_head) return;
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    task_t* c = task_list_head;
+    do {
+        if (c->is_thread && c->tgid == tgid && c->pid != except_pid &&
+            c->state != TASK_ZOMBIE && c->state != TASK_DEAD) {
+            c->state = TASK_ZOMBIE;
+            c->exit_code = 0;
+        }
+        c = c->next;
+    } while (c != task_list_head);
+    __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+}
+
 void sched_enqueue_task(task_t* t) {
     uint64_t fl;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
@@ -632,7 +742,7 @@ void sched_exit_current(int code) {
     me->exit_code = code;
     reparent_children(me);
     me->state = TASK_ZOMBIE;
-    if (me->is_process) {                              // ящик, имена, shm, .ll — сразу, не дожидаясь wait()
+    if (me->is_process && !me->is_thread) {            // ящик, имена, shm, .ll — только лидер процесса
         display_cursor_pid_exit((int)me->pid);
         igpu_pid_exit((int)me->pid, me->cr3);
         linux_abi_task_exit((int)me->pid);
@@ -641,15 +751,12 @@ void sched_exit_current(int code) {
     }
     if (me->parent && me->parent->state == TASK_SLEEPING) me->parent->state = TASK_READY;
 
-    // Память отдаём прямо здесь, а не ждём сборщика: сначала уходим на таблицы
-    // ядра (рушить то пространство, по которому работаем, нельзя), и только
-    // потом освобождаем своё. Ядерный стек задачи лежит в прямой карте ядра,
-    // поэтому смена CR3 из-под нас его не уносит; сам стек отдаст сборщик.
-    if (me->is_process && me->cr3) {
+    // Память отдаём прямо здесь, а не ждём сборщика (для потока CR3 общий — НЕ освобождаем!).
+    if (me->is_process && !me->is_thread && me->cr3) {
         uint64_t kcr3 = (uint64_t)vmm_get_kernel_pml4_phys();
         if (kcr3) __asm__ volatile("mov %0, %%cr3" :: "r"(kcr3) : "memory");
+        sched_release_space(me);
     }
-    sched_release_space(me);
 
     while (1) sched_yield();           // планировщик ZOMBIE не выбирает — сюда не вернёмся
 }
@@ -762,10 +869,10 @@ int sched_reap_zombie(task_t* parent, int target_pid, int* out_code) {
         }
     }
 
-    // Освобождаем виртуальное адресное пространство процесса (CR3)
+    // Освобождаем виртуальное адресное пространство процесса (CR3), если это не поток (CLONE_VM)
     uint64_t cur_cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
-    if (found->cr3 && found->cr3 != cur_cr3) {
+    if (!found->is_thread && found->cr3 && found->cr3 != cur_cr3) {
         vmm_destroy_address_space((uint64_t*)found->cr3);
     }
 
