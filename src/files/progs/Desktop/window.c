@@ -495,8 +495,7 @@ int window_blit_committed(int* y0, int* y1) {
             window_t* w = &g_windows[g_z[zi]];
             if (!w->proto || !w->committed || !w->surf) continue;
             if (!w->is_open || w->is_minimized) continue;
-            if (w->flags & WP_FLAG_BORDERLESS) return 0; // ARGB-окна с тенью перекомпозитируются целиком
-            int cx = w->x, cy = w->y + TITLE_BAR_HEIGHT;
+            int cx = w->x, cy = w->y + win_title_h(w);
             if (pass == 0) {
                 if (cy + w->h > (int)g_screen_h - TASKBAR_HEIGHT) return 0;
                 if (notifier_overlaps(cx, cy, w->w, w->h)) return 0;
@@ -509,8 +508,26 @@ int window_blit_committed(int* y0, int* y1) {
                 }
                 continue;
             }
-            int rad = w->maximized ? 0 : WIN_CORNER_R;
-            gfx_blit_round(cx, cy, w->w, w->h, w->surf + w->surf_off, rad, GFX_CORNER_BOTTOM);
+            if (w->flags & WP_FLAG_BORDERLESS) {
+                // Быстрый композитинг непрозрачной внутренней части CSD-окна без перерисовки обоев 1600x900
+                int pad = (w->w > 32 && w->h > 32) ? 10 : 0;
+                for (int row = pad; row < w->h - pad; row++) {
+                    int py = cy + row;
+                    if (py < 0 || py >= (int)g_screen_h) continue;
+                    const uint32_t* srow = &(w->surf + w->surf_off)[(uint32_t)row * (uint32_t)w->w];
+                    uint32_t* drow = &g_backbuffer[py * g_screen_w];
+                    int x0 = cx + pad, x1 = cx + w->w - pad;
+                    if (x0 < 0) x0 = 0;
+                    if (x1 > (int)g_screen_w) x1 = (int)g_screen_w;
+                    for (int px = x0; px < x1; px++) {
+                        uint32_t s = srow[px - cx];
+                        if ((s >> 24) == 255) drow[px] = s;
+                    }
+                }
+            } else {
+                int rad = w->maximized ? 0 : WIN_CORNER_R;
+                gfx_blit_round(cx, cy, w->w, w->h, w->surf + w->surf_off, rad, GFX_CORNER_BOTTOM);
+            }
             if (cy < lo) lo = cy;
             if (cy + w->h > hi) hi = cy + w->h;
         }

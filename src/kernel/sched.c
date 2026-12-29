@@ -732,7 +732,15 @@ int sched_send_signal(uint64_t pid, int sig) {
     // будим её родителя, если он спит в wait() (как и при обычном exit()).
     // Отрицательный exit_code — по аналогии с Unix WIFSIGNALED: "убит сигналом sig".
     target->exit_code = -sig;
-    if (target->is_process) { display_cursor_pid_exit((int)target->pid); igpu_pid_exit((int)target->pid, target->cr3); linux_abi_task_exit((int)target->pid); ipc_task_exit((int)target->pid); lib_release_pid(target->pid); smp_stop_space(target->cr3); }
+    if (target->is_process) {
+        sched_kill_thread_group(target->tgid ? target->tgid : target->pid, target->pid);
+        display_cursor_pid_exit((int)target->pid);
+        igpu_pid_exit((int)target->pid, target->cr3);
+        linux_abi_task_exit((int)target->pid);
+        ipc_task_exit((int)target->pid);
+        lib_release_pid(target->pid);
+        smp_stop_space(target->cr3);
+    }
     reparent_children(target);
     target->state = TASK_ZOMBIE;
     if (target->parent && target->parent->state == TASK_SLEEPING) target->parent->state = TASK_READY;

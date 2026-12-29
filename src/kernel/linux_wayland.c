@@ -242,7 +242,16 @@ static uint32_t scancode_to_evdev(int32_t sc) {
 static void wl_ser_puts(const char* s) { (void)s; }
 static void wl_ser_u32(uint32_t v) { (void)v; }
 
+static task_t* wl_leader(task_t* me) {
+    if (me && me->is_thread && me->tgid) {
+        task_t* l = sched_find_task(me->tgid);
+        if (l) return l;
+    }
+    return me;
+}
+
 static void handle_commit(task_t* me, wl_conn_t* c) {
+    me = wl_leader(me);
     if (!c->pending_buf_id) {
         emit_xdg_configure(c);
         return;
@@ -519,6 +528,7 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
 }
 
 static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
+    me = wl_leader(me);
     ipc_msg_t m;
     while (ipc_recv(me, &m, wait_ms) > 0) {
         wait_ms = 0;

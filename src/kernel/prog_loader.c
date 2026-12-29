@@ -448,21 +448,52 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
             argc = 2;
         }
 
-        static const char* const k_envs[] = {
+        // Определяем реальный HOME текущего пользователя (по uid из /etc/passwd, а не зашитый /home/admin!)
+        char home_dir[96];
+        home_dir[0] = '\0';
+        {
+            extern int fs_dir_exists(const char* path);
+            extern int fs_make_folder(const char* path);
+            user_info_t ui;
+            task_t* cur = sched_get_current_task();
+            int uid = cur ? cur->uid : 0;
+            if (users_find_by_uid(uid, &ui) && ui.home[0]) {
+                int i = 0; while (ui.home[i] && i < 95) { home_dir[i] = ui.home[i]; i++; }
+                home_dir[i] = '\0';
+            } else {
+                const char* def = "/root";
+                int i = 0; while (def[i]) { home_dir[i] = def[i]; i++; }
+                home_dir[i] = '\0';
+            }
+            fs_lock();
+            if (!fs_dir_exists(home_dir)) fs_make_folder(home_dir);
+            fs_unlock();
+        }
+        char env_home[128], env_xdg_cfg[128], env_xdg_data[128], env_xdg_cache[128];
+        {
+            const char* pfx[4] = { "HOME=", "XDG_CONFIG_HOME=", "XDG_DATA_HOME=", "XDG_CACHE_HOME=" };
+            char* dsts[4] = { env_home, env_xdg_cfg, env_xdg_data, env_xdg_cache };
+            for (int e = 0; e < 4; e++) {
+                int k = 0;
+                for (int i = 0; pfx[e][i] && k < 127; i++) dsts[e][k++] = pfx[e][i];
+                for (int i = 0; home_dir[i] && k < 127; i++) dsts[e][k++] = home_dir[i];
+                dsts[e][k] = '\0';
+            }
+        }
+        const char* k_envs[] = {
             "XDG_RUNTIME_DIR=/run/user/0",
             "WAYLAND_DISPLAY=wayland-0",
             "QT_QPA_PLATFORM=wayland",
             "QT_QPA_PLATFORMTHEME=generic",
             "QT_QUICK_BACKEND=software",
-            "QT_WAYLAND_DISABLE_WINDOWDECORATION=1",
             "TDESKTOP_DISABLE_GTK_INTEGRATION=1",
             "TDESKTOP_DISABLE_DBUS_INTEGRATION=1",
-            "XDG_CONFIG_HOME=/home/admin",
-            "XDG_DATA_HOME=/home/admin",
-            "XDG_CACHE_HOME=/home/admin",
+            env_xdg_cfg,
+            env_xdg_data,
+            env_xdg_cache,
             "LD_LIBRARY_PATH=/usr/lib:/lib:/lib64",
             "TERM=linux",
-            "HOME=/home/admin",
+            env_home,
             "PATH=/cmd/bin:/programs"
         };
         const int nenv = (int)(sizeof(k_envs) / sizeof(k_envs[0]));

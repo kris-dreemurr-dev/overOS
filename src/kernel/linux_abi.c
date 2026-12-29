@@ -554,18 +554,22 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
         return -L_EINVAL;
     }
     if ((fd == 1 || fd == 2) && me && me->tty_id == 0 && ipc_lookup("desktop") > 0) {
-        // Приложение запущено из Desktop: перенаправляем stdout/stderr в /tmp/app.log,
-        // чтобы не затирать экран рабочего стола сырыми консольными строками.
+        // Буферизуем логи в ОЗУ и сбрасываем в /tmp/app.log только раз в 4 КБ,
+        // чтобы не тормозить рабочий стол синхронными записями на USB на каждой строке!
         static uint8_t s_log_buf[32768];
         static uint32_t s_log_len = 0;
+        static uint32_t s_log_flushed = 0;
         const uint8_t* src = (const uint8_t*)buf;
         uint32_t add = (count > 2048) ? 2048 : (uint32_t)count;
-        if (s_log_len + add > sizeof(s_log_buf)) s_log_len = 0;
+        if (s_log_len + add > sizeof(s_log_buf)) { s_log_len = 0; s_log_flushed = 0; }
         for (uint32_t i = 0; i < add; i++) s_log_buf[s_log_len++] = src[i];
-        fs_lock();
-        if (!fs_dir_exists("/tmp")) fs_make_folder("/tmp");
-        fs_write_file("/tmp/app.log", s_log_buf, s_log_len);
-        fs_unlock();
+        if (s_log_len - s_log_flushed >= 4096) {
+            s_log_flushed = s_log_len;
+            fs_lock();
+            if (!fs_dir_exists("/tmp")) fs_make_folder("/tmp");
+            fs_write_file("/tmp/app.log", s_log_buf, s_log_len);
+            fs_unlock();
+        }
         return (int64_t)count;
     }
     int64_t r = vfs_sys_write(fd, buf, count);
