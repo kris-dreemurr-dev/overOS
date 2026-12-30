@@ -316,6 +316,8 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     uint64_t user_sp = img.stack_top;
     uint64_t start_entry = img.entry;
     uint64_t at_base = 0;
+    char elf_home_dir[96];
+    elf_home_dir[0] = '\0';
 
     if (img.is_elf) {
         uint64_t total_img = (uint64_t)img.image_pages * 4096;
@@ -341,9 +343,11 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
                     vmm_switch_directory(proc_pml4);
                     uint8_t* dst = (uint8_t*)(img.elf_segs[s].vaddr + done);
                     uint64_t n = (uint64_t)rd;
-                    uint64_t i = 0;
-                    for (; i + 8 <= n; i += 8) *(uint64_t*)(dst + i) = *(const uint64_t*)(kernel_temp_buf + i);
-                    for (; i < n; i++) dst[i] = kernel_temp_buf[i];
+                    {
+                        void* d = dst; const void* sp_c = kernel_temp_buf; uint64_t q = n >> 3;
+                        __asm__ volatile("rep movsq" : "+D"(d), "+S"(sp_c), "+c"(q) :: "memory");
+                        for (uint64_t i = n & ~7ULL; i < n; i++) dst[i] = kernel_temp_buf[i];
+                    }
                     __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
                     __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
                     done += n;
@@ -465,6 +469,7 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
                 int i = 0; while (def[i]) { home_dir[i] = def[i]; i++; }
                 home_dir[i] = '\0';
             }
+            { int i = 0; while (home_dir[i] && i < 95) { elf_home_dir[i] = home_dir[i]; i++; } elf_home_dir[i] = '\0'; }
         }
         char env_home[128], env_xdg_cfg[128], env_xdg_data[128], env_xdg_cache[128];
         {
@@ -545,6 +550,15 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
     fs_unlock();
     __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
+
+    // Безопасно создаём домашний каталог пользователя (уже ПОСЛЕ fs_unlock и с IF=1!)
+    if (elf_home_dir[0]) {
+        extern int fs_dir_exists(const char* path);
+        extern int fs_make_folder(const char* path);
+        fs_lock();
+        if (!fs_dir_exists(elf_home_dir)) fs_make_folder(elf_home_dir);
+        fs_unlock();
+    }
 
     // 5. Процесс
     uint64_t total_mem  = (uint64_t)(img.image_pages + img.stack_pages) * 4096;

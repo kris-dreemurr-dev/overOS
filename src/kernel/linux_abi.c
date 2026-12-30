@@ -1149,7 +1149,17 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
     }
 
     uint64_t pages = (len + 4095ULL) / 4096ULL;
-    if (pages > 131072) return -L_ENOMEM; // потолок 512 МБ на один mmap (для JVM heap/codecache)
+    // HotSpot JVM резервирует 1-2 ГБ виртуального пространства через mmap(PROT_NONE, MAP_ANONYMOUS)
+    // для CompressedClassSpace/CodeCache/Heap — резервируем VA мгновенно без выделения физ. ОЗУ!
+    if (is_anon && prot == 0) {
+        if (pages > 1048576ULL) return -L_ENOMEM; // до 4 ГБ VA-резервации
+        uint64_t base = is_fixed ? (addr & ~4095ULL) : alloc_anon_va(task_tgid(me), pages * 4096ULL);
+        if (!base) return -L_ENOMEM;
+        if (is_fixed) vmm_protect_range((uint64_t*)me->cr3, base, pages, 0);
+        return (int64_t)base;
+    }
+
+    if (pages > 131072) return -L_ENOMEM; // потолок 512 МБ на один активный mmap
 
     uint64_t base = 0;
     if (is_fixed) {
@@ -1179,7 +1189,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
         }
     }
 
-    // 2. Файловый mmap (используется ld-linux-x86-64.so.2 для загрузки .so библиотек!)
+    // 2. Файловый mmap (используется ld-linux-x86-64.so.2 и libjimage.so для modules!)
     if (!is_anon && fd >= 0 && fd < MAX_FD) {
         file_descriptor_t** fdt = sched_fd_table(me);
         file_descriptor_t* f = fdt ? fdt[fd] : NULL;
@@ -1187,16 +1197,13 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
         uint64_t done = 0;
         while (done < len) {
             uint64_t chunk = len - done;
-            if (chunk > 65536) chunk = 65536;
+            if (chunk > 4194304ULL) chunk = 4194304ULL;
             int64_t rd = f->node->ops->read(f->node, off + done, chunk, (uint8_t*)base + done);
             if (rd <= 0) break;
             done += (uint64_t)rd;
+            extern void fs_lock_touch(void);
+            fs_lock_touch();
         }
-    }
-
-    // 3. Применяем запрошенные права доступа (PROT_NONE для guard/safepoint страниц JVM!)
-    if (prot == 0) {
-        vmm_protect_range(pml4, base, pages, 0);
     }
 
     return (int64_t)base;
@@ -1328,6 +1335,21 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         if (nr == 24) { __asm__ volatile("pause" ::: "memory"); return 0; } // sched_yield
         if (nr == 39) return me ? (int64_t)task_tgid(me) : 1;               // getpid
         if (nr == 186) return me ? (int64_t)me->pid : 1;                    // gettid
+        if (nr == 231) { // exit_group(code) с AP-ядра: будим/завершаем лидера на BSP и уходим в ap_idle!
+            if (me) {
+                uint64_t tg = (uint64_t)task_tgid(me);
+                linux_bkl_lock();
+                sched_kill_thread_group(tg, me->pid);
+                task_t* leader = sched_find_task(tg);
+                if (leader && leader != me && leader->state != TASK_ZOMBIE && leader->state != TASK_DEAD) {
+                    leader->exit_code = (int)r->rdi;
+                    __atomic_store_n(&leader->state, TASK_ZOMBIE, __ATOMIC_SEQ_CST);
+                }
+                linux_bkl_unlock();
+            }
+            smp_ap_linux_exit();
+            return 0;
+        }
         if (nr == 60) { // exit(code) потока на AP
             if (me && me->clear_tid_addr && vmm_user_range_ok(me->clear_tid_addr, 4)) {
                 *(volatile uint32_t*)me->clear_tid_addr = 0;
@@ -1365,11 +1387,10 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
     }
 
-    // Остальные сисколлы сериализуем через BKL, когда AP-потоки могут бежать параллельно.
-    // ВАЖНО: блокирующие сисколлы и exit/exit_group не должны держать BKL!
-    int need_bkl = (smp_online() > 0) &&
-                   (nr != 60 && nr != 231) &&
-                   (on_ap || (nr != 7 && nr != 35 && nr != 61 && nr != 202 && nr != 230 && nr != 232 && nr != 281));
+    // Пока Linux CLONE_THREAD выполняются на BSP (ap_idx = -1), BKL не нужен —
+    // иначе блокирующий recvmsg/read на BSP, держащий спинлок при sched_yield(),
+    // приводит к самоблокировке между двумя потоками на одном ядре!
+    int need_bkl = 0;
     if (need_bkl) linux_bkl_lock();
     int64_t ret = linux_syscall_dispatch_inner(r);
     if (need_bkl) linux_bkl_unlock();
@@ -1458,12 +1479,28 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 9: // mmap
             return lsys_mmap(me, a1, a2, a3, a4, (int64_t)a5, a6);
 
-        case 10: { // mprotect(addr, len, prot)
+        case 10: { // mprotect(addr, len, prot) — довыделяет страницы из ленивого PROT_NONE резерва JVM!
             if (!me) return -L_EINVAL;
             if (a1 & 0xFFFULL) return -L_EINVAL;
             if (a2 == 0) return 0;
             uint64_t pages = (a2 + 4095ULL) / 4096ULL;
-            vmm_protect_range((uint64_t*)me->cr3, a1, pages, (uint32_t)a3);
+            uint64_t* pml4 = (uint64_t*)me->cr3;
+            if (a3 != 0 && a1 >= 0x0000000100000000ULL && a1 < 0x00007FFFFFF00000ULL) {
+                uint32_t mflags = VMM_FLAG_USER | ((a3 & 2U) ? VMM_FLAG_WRITABLE : 0);
+                for (uint64_t i = 0; i < pages; i++) {
+                    uint64_t va = a1 + i * 4096ULL;
+                    if (!vmm_page_present(pml4, va)) {
+                        void* phys = pmm_alloc_page();
+                        if (!phys) return -L_ENOMEM;
+                        bzero_local((void*)PHYS_TO_VIRT(phys), 4096);
+                        if (!vmm_map_page(pml4, va, (uint64_t)phys, mflags)) {
+                            pmm_free_page(phys);
+                            return -L_ENOMEM;
+                        }
+                    }
+                }
+            }
+            vmm_protect_range(pml4, a1, pages, (uint32_t)a3);
             return 0;
         }
 
@@ -2074,13 +2111,18 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             uint64_t b_arg = (nr == 89) ? a2 : a3;
             uint64_t s_arg = (nr == 89) ? a3 : a4;
             if (!vmm_user_str_ok(p_arg, 256) || !vmm_user_range_ok(b_arg, s_arg)) return -L_EFAULT;
-            if (str_eq((const char*)p_arg, "/proc/self/exe") && me && me->exe[0]) {
+            const char* rp = (const char*)p_arg;
+            if (str_eq(rp, "/proc/self/exe") && me && me->exe[0]) {
                 uint64_t l = cstr_len(me->exe);
                 if (l > s_arg) l = s_arg;
                 for (uint64_t i = 0; i < l; i++) ((char*)b_arg)[i] = me->exe[i];
                 return (int64_t)l;
             }
-            return -L_ENOENT;
+            // POSIX: readlink() на обычном файле/каталоге обязан вернуть -EINVAL (иначе realpath() в JVM падает с ENOENT!)
+            fs_lock();
+            int ex = fs_dir_exists(rp) || fs_file_exists(rp);
+            fs_unlock();
+            return ex ? -L_EINVAL : -L_ENOENT;
         }
 
         case 102: // getuid

@@ -118,6 +118,7 @@ typedef struct {
     uint16_t vid, pid;
     uint8_t  cls, sub, proto;   // класс интерфейса (8/6/80 = флешка)
     uint8_t  ep_in, ep_out;     // номера bulk-точек интерфейса-накопителя
+    uint8_t  ep_in_burst, ep_out_burst; // bMaxBurst из USB 3.0 SS Endpoint Companion (0x30)
     char     vendor[9];         // SCSI INQUIRY
     char     product[17];
     int      disk;              // номер в реестре дисков (drivers/blk.c), -1 -- не диск

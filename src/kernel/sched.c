@@ -188,6 +188,10 @@ void sched_start_process(task_t* t) {
 }
 
 void sched_yield(void) {
+    if (smp_on_ap()) {
+        __asm__ volatile("pause" ::: "memory");
+        return;
+    }
     uint64_t flags;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
 
@@ -618,9 +622,10 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
     if ((flags & 0x01000000ULL) && child_tidptr && vmm_user_range_ok(child_tidptr, 4))
         *(uint32_t*)child_tidptr = (uint32_t)t->pid;
 
-    // Stage 2 SMP: пробуем отдать Linux-поток на свободное рабочее ядро (AP)!
-    // Если все AP заняты — поток спокойно пойдёт в Round-Robin на BSP.
-    int ap_idx = smp_start_linux_thread(t, t->cr3, t->fs_base, regs_frame, child_stack, (int)t->pid);
+    // Stage 2 SMP: инфраструктура AP-потоков (swapgs/LSTAR/ap_idle) готова, но
+    // Qt6/GLib (Telegram) активно дергают общие VFS/pipe/epoll/IPC из ранних потоков
+    // до wl_bridge_open; пока не введены per-table спинлоки, крутим CLONE_THREAD на BSP.
+    int ap_idx = -1;
     if (ap_idx >= 0) {
         t->state = TASK_SLEEPING; // BSP-планировщик не трогает поток, пока он бежит на AP
         t->wait_flags = 0;
@@ -652,6 +657,9 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
 task_t* sched_spawn_linux_fork(const void* regs_frame, uint64_t child_stack) {
     task_t* parent = current_task;
     if (!parent || !regs_frame || !parent->cr3) return NULL;
+    // Без Copy-on-Write глубокое клонирование >64 МБ процесса (например, QProcess("update-desktop-database")
+    // внутри 266-МБ Telegram Desktop!) копирует 68 000 страниц и вешает запуск на десятки секунд.
+    if (parent->mem_size > 64ULL * 1024 * 1024) return NULL;
 
     uint64_t* child_cr3 = vmm_clone_address_space((uint64_t*)parent->cr3);
     if (!child_cr3) return NULL;
@@ -1064,6 +1072,10 @@ void sched_wake_ipc(uint64_t pid) {
 }
 
 void sched_sleep_ms(uint32_t ms) {
+    if (smp_on_ap()) {
+        if (ms) smp_ap_sleep_ms(ms);
+        return;
+    }
     if (!current_task || ms == 0) return;
     uint64_t fl;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");

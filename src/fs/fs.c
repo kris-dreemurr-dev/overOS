@@ -41,7 +41,9 @@ void fs_unlock(void) {
 }
 
 void fs_lock_touch(void) {
+    extern volatile uint32_t g_wd_kmain_hb;
     if (g_fs_lock_since) g_fs_lock_since = timer_ticks ? timer_ticks : 1;
+    if (g_wd_kmain_hb) g_wd_kmain_hb = timer_ticks ? timer_ticks : 1;
 }
 
 

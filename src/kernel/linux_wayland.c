@@ -718,6 +718,13 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
     }
 }
 
+int wl_bridge_has_pid(int pid) {
+    for (int i = 0; i < WL_MAX_CONNS; i++) {
+        if (s_conns[i].used && s_conns[i].pid == pid) return 1;
+    }
+    return 0;
+}
+
 int wl_bridge_open(int pid) {
     int dp = ipc_lookup(WP_SERVICE_NAME);
     if (dp <= 0) return -1;

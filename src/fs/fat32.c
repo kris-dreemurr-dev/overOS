@@ -789,6 +789,10 @@ int fat32_read_at(const char* name, uint32_t offset, void* out_buffer, uint32_t 
             uint32_t next = fat32_get_next_cluster(run_start + run_count - 1);
             if (next != run_start + run_count) break;
             run_count++;
+            if ((run_count & 255U) == 0) {
+                extern void fs_lock_touch(void);
+                fs_lock_touch();
+            }
         }
 
         uint32_t run_bytes = run_count * bpc - in_cluster;
@@ -818,6 +822,8 @@ int fat32_read_at(const char* name, uint32_t offset, void* out_buffer, uint32_t 
 
         cluster = fat32_get_next_cluster(run_start + run_count - 1);
         in_cluster = 0;
+        extern void fs_lock_touch(void);
+        fs_lock_touch();
     }
 
     return (int)done;

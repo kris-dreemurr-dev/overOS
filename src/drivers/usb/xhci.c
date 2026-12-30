@@ -497,6 +497,14 @@ static void parse_config(xhci_dev_t* d, const uint8_t* cfg, int len) {
             if ((attr & 3) == 2) {                 // bulk
                 if (addr & 0x80) d->ep_in = addr & 0x0F;
                 else             d->ep_out = addr & 0x0F;
+                // USB 3.0 SuperSpeed Endpoint Companion Descriptor (type 0x30) следует сразу за Endpoint!
+                uint32_t ni = i + dlen;
+                if (ni + 6 <= (uint32_t)len && cfg[ni] >= 6 && cfg[ni + 1] == 0x30) {
+                    uint8_t burst = cfg[ni + 2];
+                    if (burst > 15) burst = 15;
+                    if (addr & 0x80) d->ep_in_burst  = burst;
+                    else             d->ep_out_burst = burst;
+                }
             }
         } else if (dtype == 0x21 && dlen >= 9 && in_hid) {   // HID: длина дескриптора отчёта
             for (int k = 0; k < cfg[i + 5] && 6 + 3 * k + 2 < dlen; k++)

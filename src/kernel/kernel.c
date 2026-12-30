@@ -1306,7 +1306,7 @@ extern char              g_fs_lock_op[16];
 extern char              g_fs_lock_path[96];
 
 static volatile int      g_wd_armed    = 0;
-static volatile uint32_t g_wd_kmain_hb = 0;
+volatile uint32_t        g_wd_kmain_hb = 0;
 static volatile int      g_wd_fired    = 0;
 static char              g_wd_reason[220];
 
