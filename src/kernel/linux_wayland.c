@@ -21,7 +21,7 @@ extern uint16_t screen_height;
 #define WL_MAX_CONNS   8
 #define WL_MAX_POOLS   32
 #define WL_MAX_BUFS    64
-#define WL_RX_CAP      8192
+#define WL_RX_CAP      32768
 #define WL_TX_CAP      8192
 
 // Имена глобальных объектов реестра
@@ -450,10 +450,10 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             c->pointer_id = w[0];
         } else if (op == 1 && pay_len >= 4) { // get_keyboard(id)
             c->keyboard_id = w[0];
-            // wl_keyboard.repeat_info (op 5): rate=25, delay=400
+            // wl_keyboard.repeat_info (op 5): rate=15, delay=600 (не срабатывает на коротких паузах)
             emit_event_hdr(c, c->keyboard_id, 5, 16);
-            out_push_u32(c, 25);
-            out_push_u32(c, 400);
+            out_push_u32(c, 15);
+            out_push_u32(c, 600);
         }
         return;
     }
@@ -599,7 +599,7 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
             emit_event_hdr(c, c->xdg_surf_id, 0, 12); // xdg_surface.configure(serial)
             out_push_u32(c, ++c->serial);
         } else if (type == WP_FRAME_DONE && c->frame_cb_id) {
-            if ((uint32_t)(now - c->frame_cb_tick) >= 12U) {
+            if ((uint32_t)(now - c->frame_cb_tick) >= 10U) {
                 uint32_t cb = c->frame_cb_id;
                 c->frame_cb_id = 0;
                 emit_callback_done(c, cb, now);
@@ -815,13 +815,13 @@ int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, i
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return -9;
     wl_conn_t* c = &s_conns[handle];
 
+    // ВСЕГДА неблокирующе вычитываем свежие WP_EV_KEY/WP_EV_MOUSE из IPC до отдачи out_buf,
+    // чтобы клавиши не застревали позади wl_buffer.release!
+    pump_desktop_ipc(me, c, 0);
     wl_check_frame_cb(c);
-    if (c->out_len == 0) {
-        uint32_t w = nonblock ? 0 : (c->frame_cb_id ? 16 : 50);
-        pump_desktop_ipc(me, c, w);
-        wl_check_frame_cb(c);
-        while (c->out_len == 0 && !nonblock) {
-            pump_desktop_ipc(me, c, c->frame_cb_id ? 16 : 50);
+    if (c->out_len == 0 && !nonblock) {
+        while (c->out_len == 0) {
+            pump_desktop_ipc(me, c, c->frame_cb_id ? 12 : 30);
             wl_check_frame_cb(c);
         }
     }

@@ -439,7 +439,7 @@ void gfx_present_rows(int y0, int y1) {
     if (y1 <= y0) return;
     if (y0 == 0 && y1 == (int)g_screen_h) { gfx_present(); return; }
 
-    if (g_gpu_bo_handle && (y1 - y0) >= 64) {
+    if (g_gpu_bo_handle) {
         dt_gpu_present_t pr = { g_gpu_bo_handle, g_screen_w * 4, 0, y0, (int32_t)g_screen_w, y1 - y0 };
         if (dt_sys_gpu(8, (uint64_t)(uintptr_t)&pr, 0) == 0) return;
     }

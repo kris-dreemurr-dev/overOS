@@ -1705,9 +1705,72 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
     return ret;
 }
 
+// Лёгкий профайлер горячих сисколлов (сбрасывает сводку в /tmp/hotsys.txt раз в 8 с при >15k сисколлов)
+static uint32_t s_prof_sys[512];
+static uint32_t s_prof_total = 0;
+static uint32_t s_prof_tick  = 0;
+static uint32_t s_prof_pid[64];
+static uint32_t s_prof_pcnt[64];
+
+static void prof_put_u32(char* b, int* pos, int max, uint32_t v) {
+    char d[12]; int n = 0;
+    do { d[n++] = (char)('0' + (v % 10)); v /= 10; } while (v && n < 11);
+    while (n-- && *pos < max - 1) b[(*pos)++] = d[n];
+}
+static void prof_put_s(char* b, int* pos, int max, const char* s) {
+    while (*s && *pos < max - 1) b[(*pos)++] = *s++;
+}
+
+static void prof_tick_record(task_t* me, uint64_t nr) {
+    if (nr < 512) s_prof_sys[nr]++;
+    uint32_t pid = me ? (uint32_t)me->pid : 0;
+    for (int i = 0; i < 64; i++) {
+        if (s_prof_pid[i] == pid || s_prof_pid[i] == 0) {
+            s_prof_pid[i] = pid;
+            s_prof_pcnt[i]++;
+            break;
+        }
+    }
+    s_prof_total++;
+    if (s_prof_total >= 15000U && (uint32_t)(timer_ticks - s_prof_tick) >= 8000U) {
+        s_prof_tick = timer_ticks;
+        char buf[384]; int pos = 0;
+        prof_put_s(buf, &pos, sizeof(buf), "total="); prof_put_u32(buf, &pos, sizeof(buf), s_prof_total);
+        prof_put_s(buf, &pos, sizeof(buf), " | top_sys:");
+        for (int k = 0; k < 6; k++) {
+            int best = -1; uint32_t bv = 0;
+            for (int i = 0; i < 512; i++) if (s_prof_sys[i] > bv) { bv = s_prof_sys[i]; best = i; }
+            if (best < 0 || bv == 0) break;
+            prof_put_s(buf, &pos, sizeof(buf), " "); prof_put_u32(buf, &pos, sizeof(buf), (uint32_t)best);
+            prof_put_s(buf, &pos, sizeof(buf), "="); prof_put_u32(buf, &pos, sizeof(buf), bv);
+            s_prof_sys[best] = 0;
+        }
+        prof_put_s(buf, &pos, sizeof(buf), "\ntop_pid:");
+        for (int k = 0; k < 5; k++) {
+            int best = -1; uint32_t bv = 0;
+            for (int i = 0; i < 64; i++) if (s_prof_pcnt[i] > bv) { bv = s_prof_pcnt[i]; best = i; }
+            if (best < 0 || bv == 0) break;
+            prof_put_s(buf, &pos, sizeof(buf), " p"); prof_put_u32(buf, &pos, sizeof(buf), s_prof_pid[best]);
+            prof_put_s(buf, &pos, sizeof(buf), "="); prof_put_u32(buf, &pos, sizeof(buf), bv);
+            s_prof_pcnt[best] = 0;
+        }
+        prof_put_s(buf, &pos, sizeof(buf), "\n");
+        buf[pos] = 0;
+        for (int i = 0; i < 512; i++) s_prof_sys[i] = 0;
+        for (int i = 0; i < 64; i++) { s_prof_pid[i] = 0; s_prof_pcnt[i] = 0; }
+        s_prof_total = 0;
+        __asm__ volatile("sti");
+        fs_lock();
+        fs_write_file("/tmp/hotsys.txt", buf, (uint32_t)pos);
+        fs_unlock();
+        __asm__ volatile("cli");
+    }
+}
+
 static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
     task_t* me = sched_get_current_task();
     uint64_t nr = r->rax;
+    if (!smp_on_ap()) prof_tick_record(me, nr);
     uint64_t a1 = r->rdi, a2 = r->rsi, a3 = r->rdx;
     uint64_t a4 = r->r10, a5 = r->r8,  a6 = r->r9;
 
@@ -1763,7 +1826,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 7: { // poll(fds, nfds, timeout_ms)
             uint64_t nfds = a2;
             int timeout_ms = (int)(int32_t)a3;
-            if (nfds > 32) return -L_EINVAL;
+            if (nfds > 128) return -L_EINVAL;
             if (nfds && !vmm_user_range_ok(a1, nfds * sizeof(linux_pollfd_t))) return -L_EFAULT;
             linux_pollfd_t* fds = (linux_pollfd_t*)a1;
             uint32_t start = timer_ticks;
@@ -2640,9 +2703,13 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             int timeout_ms = -1;
             if (a3 && vmm_user_range_ok(a3, sizeof(linux_timespec_t))) {
                 const linux_timespec_t* ts = (const linux_timespec_t*)a3;
-                timeout_ms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
+                int64_t ms = ts->tv_sec * 1000LL + ts->tv_nsec / 1000000LL;
+                if (ms == 0 && ts->tv_nsec > 0) ms = 1;
+                if (ms < 0) ms = 0;
+                if (ms > 600000LL) ms = 600000LL;
+                timeout_ms = (int)ms;
             }
-            if (nfds > 32) return -L_EINVAL;
+            if (nfds > 128) return -L_EINVAL;
             if (nfds && !vmm_user_range_ok(a1, nfds * sizeof(linux_pollfd_t))) return -L_EFAULT;
             linux_pollfd_t* fds = (linux_pollfd_t*)a1;
             uint32_t start = timer_ticks;

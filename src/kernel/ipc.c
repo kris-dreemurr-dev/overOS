@@ -66,6 +66,31 @@ int ipc_send(task_t* from, int dst_pid, const void* data, uint32_t len) {
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
     ipc_box_t* b = box_get(dst_pid);
     int r = -1;
+    // Коалесцируем высокочастотные события движения мыши (WP_EV_MOUSE=10, kind=0) и WP_FRAME_DONE(15),
+    // чтобы они никогда не забивали почтовый ящик и не вытесняли нажатия/отпускания клавиш (WP_EV_KEY)!
+    if (b && b->head > b->tail && len >= 4) {
+        uint32_t ntype = *(const uint32_t*)data;
+        ipc_msg_t* prev = &b->msgs[(b->head - 1) % IPC_QUEUE_LEN];
+        if (prev->len == len && prev->sender_pid == (int32_t)from->pid && *(const uint32_t*)prev->data == ntype) {
+            if (ntype == 15 /* WP_FRAME_DONE */) {
+                k_copy(prev->data, data, len);
+                sched_wake_ipc((uint64_t)dst_pid);
+                __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+                return 0;
+            }
+            if (ntype == 10 /* WP_EV_MOUSE */ && len >= 24) {
+                const int32_t* np = (const int32_t*)data;
+                const int32_t* pp = (const int32_t*)prev->data;
+                // kind == 0 (MOVE) и те же кнопки -> обновляем координаты на месте!
+                if (np[4] == 0 && pp[4] == 0 && np[5] == pp[5]) {
+                    k_copy(prev->data, data, len);
+                    sched_wake_ipc((uint64_t)dst_pid);
+                    __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+                    return 0;
+                }
+            }
+        }
+    }
     if (b && b->head - b->tail < IPC_QUEUE_LEN) {
         ipc_msg_t* m = &b->msgs[b->head % IPC_QUEUE_LEN];
         m->sender_pid = (int32_t)from->pid;

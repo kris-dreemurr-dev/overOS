@@ -16,7 +16,7 @@
 // =============================================================================
 
 #define IPC_MSG_MAX    256
-#define IPC_QUEUE_LEN  64
+#define IPC_QUEUE_LEN  256
 #define IPC_NAME_MAX   32
 
 typedef struct {
