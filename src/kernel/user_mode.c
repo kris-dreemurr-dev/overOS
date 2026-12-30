@@ -1474,6 +1474,29 @@ case 31: { // sys_execve(const char* filename, const char* args)
                 uid = (int)(arg3 >> 32);
                 gid = (int)(arg3 & 0xFFFFFFFF);
             }
+            // Крупные приложения (> 2 МБ, например telegram.elf 266 МБ) грузим в фоновом
+            // потоке ядра bg_loader, чтобы desktop.prg не зависал и курсор оставался плавным!
+            static volatile int s_bg_started = 0;
+            static volatile int s_bg_pending = 0;
+            static char s_bg_path[OV_PATH_MAX];
+            static char s_bg_arg[OV_PATH_MAX];
+            static int  s_bg_uid = 0, s_bg_gid = 0;
+            extern void bg_loader_ensure_started(volatile int* pending, char* p, char* a, int* u, int* g);
+            fs_lock();
+            uint32_t fsz = fs_file_size(kpath);
+            fs_unlock();
+            if (fsz > (2U * 1024U * 1024U) && !s_bg_pending) {
+                for (int i = 0; i < OV_PATH_MAX; i++) { s_bg_path[i] = kpath[i]; if (!kpath[i]) break; }
+                for (int i = 0; i < OV_PATH_MAX; i++) { s_bg_arg[i]  = karg[i];  if (!karg[i])  break; }
+                s_bg_uid = uid;
+                s_bg_gid = gid;
+                if (!s_bg_started) {
+                    s_bg_started = 1;
+                    bg_loader_ensure_started(&s_bg_pending, s_bg_path, s_bg_arg, &s_bg_uid, &s_bg_gid);
+                }
+                s_bg_pending = 1;
+                return 1; // немедленный возврат в desktop.prg!
+            }
             int err;
             task_t* p = prog_spawn(kpath, karg, uid, gid, 1, &err);
             if (p) sched_start_process(p);          // sys_spawn: передним планом не владеет

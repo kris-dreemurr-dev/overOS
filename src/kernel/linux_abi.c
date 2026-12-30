@@ -1819,26 +1819,33 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 59: { // execve(pathname, argv, envp)
             if (!vmm_user_str_ok(a1, 256)) return -L_EFAULT;
             static char kpath[256];
-            static char kargv_buf[32][128];
-            static char* kargv[32];
-            static char kenv_buf[32][160];
+            static char kargv_pool[32768];
+            static char* kargv[64];
+            static char kenv_buf[32][256];
             static char* kenv[32];
             copy_cstr(kpath, (const char*)a1, sizeof(kpath));
             int argc = 0, envc = 0;
+            uint32_t apool = 0;
             if (a2) {
                 const uint64_t* av = (const uint64_t*)a2;
-                while (argc < 31 && vmm_user_range_ok((uint64_t)&av[argc], 8) && av[argc]) {
-                    if (!vmm_user_str_ok(av[argc], 128)) break;
-                    copy_cstr(kargv_buf[argc], (const char*)av[argc], 128);
-                    kargv[argc] = kargv_buf[argc];
+                while (argc < 63 && vmm_user_range_ok((uint64_t)&av[argc], 8) && av[argc]) {
+                    uint32_t avail = (apool < sizeof(kargv_pool) - 1) ? (uint32_t)(sizeof(kargv_pool) - apool) : 0;
+                    if (avail < 2 || !vmm_user_str_ok(av[argc], avail)) break;
+                    const char* src = (const char*)av[argc];
+                    kargv[argc] = &kargv_pool[apool];
+                    uint32_t k = 0;
+                    while (src[k] && apool + 1 < sizeof(kargv_pool)) {
+                        kargv_pool[apool++] = src[k++];
+                    }
+                    kargv_pool[apool++] = '\0';
                     argc++;
                 }
             }
             if (a3) {
                 const uint64_t* ev = (const uint64_t*)a3;
                 while (envc < 31 && vmm_user_range_ok((uint64_t)&ev[envc], 8) && ev[envc]) {
-                    if (!vmm_user_str_ok(ev[envc], 160)) break;
-                    copy_cstr(kenv_buf[envc], (const char*)ev[envc], 160);
+                    if (!vmm_user_str_ok(ev[envc], 256)) break;
+                    copy_cstr(kenv_buf[envc], (const char*)ev[envc], 256);
                     kenv[envc] = kenv_buf[envc];
                     envc++;
                 }
@@ -2622,28 +2629,28 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             file_descriptor_t** fdt = sched_fd_table(me);
             if (fd < 0 || fd >= MAX_FD || !fdt || !fdt[fd] || !fdt[fd]->node) return -L_EBADF;
             file_descriptor_t* f = fdt[fd];
-            if (f->offset > 0) return 0; // уже выдали все записи
-            static fs_file_info_t dlist[64];
+            static fs_file_info_t dlist[256];
             fs_lock();
-            int n = fs_get_dir_files(f->node->name, dlist, 64);
+            int n = fs_get_dir_files(f->node->name, dlist, 256);
             fs_unlock();
-            if (n <= 0) { f->offset = 1; return 0; }
+            if (n <= 0 || (int)f->offset >= n) return 0;
             uint8_t* out = (uint8_t*)a2;
             uint64_t pos = 0;
-            for (int i = 0; i < n; i++) {
+            int i = (int)f->offset;
+            for (; i < n; i++) {
                 const char* nm = dlist[i].clean_name[0] ? dlist[i].clean_name : dlist[i].name;
                 uint64_t nl = 0; while (nm[nl]) nl++;
                 uint16_t reclen = (uint16_t)((19 + nl + 1 + 7) & ~7ULL);
                 if (pos + reclen > a3) break;
                 for (uint16_t z = 0; z < reclen; z++) out[pos + z] = 0;
                 *(uint64_t*)(out + pos + 0) = (uint64_t)(i + 2);          // d_ino
-                *(uint64_t*)(out + pos + 8) = pos + reclen;               // d_off
+                *(uint64_t*)(out + pos + 8) = (uint64_t)(i + 1);          // d_off
                 *(uint16_t*)(out + pos + 16) = reclen;                    // d_reclen
                 out[pos + 18] = (dlist[i].attr & 0x10) ? 4 : 8;           // DT_DIR(4) / DT_REG(8)
                 for (uint64_t k = 0; k < nl; k++) out[pos + 19 + k] = (uint8_t)nm[k];
                 pos += reclen;
             }
-            f->offset = 1;
+            f->offset = (uint64_t)i;
             return (int64_t)pos;
         }
 

@@ -335,7 +335,7 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
                 uint64_t next_dot = 16ULL * 1024 * 1024;
                 while (done < seg_fsz) {
                     uint64_t chunk = seg_fsz - done;
-                    if (chunk > (4 * 1024 * 1024)) chunk = 4 * 1024 * 1024;
+                    if (chunk > (512 * 1024)) chunk = 512 * 1024;
                     int rd = fs_read_at(filename, (uint32_t)(img.elf_segs[s].offset + done),
                                         kernel_temp_buf, (uint32_t)chunk);
                     if (rd <= 0) break;
@@ -352,6 +352,8 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
                     __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
                     done += n;
                     if (done >= next_dot) { elf_ser_puts("."); next_dot += 16ULL * 1024 * 1024; }
+                    // Отдаём квант планировщику (курсор и окна desktop.prg остаются плавными!)
+                    sched_yield();
                 }
             }
             __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
@@ -452,15 +454,13 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
             argc = 2;
         }
 
-        // Определяем реальный HOME текущего пользователя (по uid из /etc/passwd, а не зашитый /home/admin!)
-        // ВАЖНО: здесь мы уже держим fs_lock() и находимся под cli + proc_pml4, поэтому
-        // повторный fs_lock() вызывал рекурсивный дедлок! Каталог создадим ниже после fs_unlock().
+        // Определяем реальный HOME целевого пользователя (по параметру uid, а НЕ cur->uid!
+        // Иначе при запуске от desktop.prg (root) процесс пользователя kris (uid=1000)
+        // получал HOME=/root и ловил отказ прав при записи в /root/TelegramDesktop!)
         char home_dir[96];
         home_dir[0] = '\0';
         {
             user_info_t ui;
-            task_t* cur = sched_get_current_task();
-            int uid = cur ? cur->uid : 0;
             if (users_find_by_uid(uid, &ui) && ui.home[0]) {
                 int i = 0; while (ui.home[i] && i < 95) { home_dir[i] = ui.home[i]; i++; }
                 home_dir[i] = '\0';
@@ -730,8 +730,8 @@ int prog_execve_linux(const char* filename, char* const* argv, int argc,
         (dst_ptr) = sp; \
     } while (0)
 
-    uint64_t argv_ptrs[32];
-    int narg = (argc > 0 && argc < 32) ? argc : 1;
+    uint64_t argv_ptrs[64];
+    int narg = (argc > 0 && argc < 64) ? argc : 1;
     if (argc > 0) {
         for (int a = 0; a < narg; a++) EXEC_PUSH_STR(argv_ptrs[a], argv[a]);
     } else {
@@ -807,4 +807,35 @@ int prog_execve_linux(const char* filename, char* const* argv, int argc,
     if (out_entry) *out_entry = start_entry;
     if (out_sp)    *out_sp    = (uint64_t)w;
     return 0;
+}
+
+// =============================================================================
+// Фоновый загрузчик крупных приложений (>2 МБ) — чтобы desktop.prg не зависал
+// и курсор оставался плавным во время чтения telegram.elf с USB/диска!
+// =============================================================================
+static volatile int* s_bg_pend_ptr = 0;
+static char*         s_bg_path_ptr = 0;
+static char*         s_bg_arg_ptr  = 0;
+static int*          s_bg_uid_ptr  = 0;
+static int*          s_bg_gid_ptr  = 0;
+
+static void bg_loader_thread(void) {
+    for (;;) {
+        if (s_bg_pend_ptr && *s_bg_pend_ptr) {
+            int err = 0;
+            task_t* p = prog_spawn(s_bg_path_ptr, s_bg_arg_ptr, *s_bg_uid_ptr, *s_bg_gid_ptr, 1, &err);
+            if (p) sched_start_process(p);
+            *s_bg_pend_ptr = 0;
+        }
+        sched_sleep_ms(20);
+    }
+}
+
+void bg_loader_ensure_started(volatile int* pending, char* p, char* a, int* u, int* g) {
+    s_bg_pend_ptr = pending;
+    s_bg_path_ptr = p;
+    s_bg_arg_ptr  = a;
+    s_bg_uid_ptr  = u;
+    s_bg_gid_ptr  = g;
+    task_create_kernel(bg_loader_thread, "bg_loader");
 }

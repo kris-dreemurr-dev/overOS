@@ -161,15 +161,40 @@ static void xp_update_status_right(const char* status_right) {
     int sw = (int)screen_width;
     int sh = (int)screen_height;
     int bar_y = sh - 24;
-    int area_x = sw / 3;
-    if (area_x < 240) area_x = 240;
-    xp_fill_rect(area_x, bar_y, sw - area_x, 24, XP_BAR_BG);
+    // Фиксированная черта-разделитель: не дёргается при смене длины имени файла!
+    int div_x = sw - 420;
+    if (div_x < sw / 2) div_x = sw / 2;
+    int clear_x = div_x - 120;
+    if (clear_x < 240) clear_x = 240;
+    xp_fill_rect(clear_x, bar_y, sw - clear_x, 24, XP_BAR_BG);
     if (status_right && status_right[0]) {
-        int rw = xp_utf8_chars(status_right) * 8 + 20;
-        int rx = sw - rw;
-        if (rx < area_x + 12) rx = area_x + 12;
-        xp_fill_rect(rx - 8, bar_y + 2, 2, 20, XP_BLACK);
-        kputs_at(rx, bar_y + 4, status_right, XP_BLACK);
+        // Если строка содержит '|', левую часть (счётчик файлов) рисуем СЛЕВА от фиксированной черты,
+        // а правую часть ("Копирование: ...") — СПРАВА от неё.
+        const char* bar = 0;
+        for (const char* p = status_right; *p; p++) {
+            if (*p == '|') { bar = p; break; }
+        }
+        xp_fill_rect(div_x, bar_y + 2, 2, 20, XP_BLACK);
+        if (bar) {
+            char left_part[32];
+            int ln = 0;
+            for (const char* p = status_right; p < bar && ln < 31; p++) left_part[ln++] = *p;
+            while (ln > 0 && left_part[ln - 1] == ' ') ln--;
+            left_part[ln] = '\0';
+            const char* right_part = bar + 1;
+            while (*right_part == ' ') right_part++;
+            if (left_part[0]) {
+                int lw = xp_utf8_chars(left_part) * 8;
+                int lx = div_x - 10 - lw;
+                if (lx < clear_x) lx = clear_x;
+                kputs_at(lx, bar_y + 4, left_part, XP_BLACK);
+            }
+            if (right_part[0]) {
+                kputs_at(div_x + 10, bar_y + 4, right_part, XP_BLACK);
+            }
+        } else {
+            kputs_at(div_x + 10, bar_y + 4, status_right, XP_BLACK);
+        }
     }
 }
 
