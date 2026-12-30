@@ -313,6 +313,15 @@ static int xhci_event_wait(xhci_trb_t* out, uint32_t ms) {
         }
         if ((uint32_t)(*(volatile uint32_t*)&timer_ticks - start) > ms) return 0;
         if (++spins > spin_cap) return 0;
+        if ((spins & 4095U) == 0) {
+            uint64_t rfl;
+            __asm__ volatile("pushfq; popq %0" : "=r"(rfl));
+            if (rfl & 0x200ULL) {
+                extern void* sched_get_current_task(void);
+                extern void sched_yield(void);
+                if (sched_get_current_task()) sched_yield();
+            }
+        }
         __asm__ volatile("pause");
     }
 }

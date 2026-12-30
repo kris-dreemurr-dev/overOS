@@ -737,9 +737,29 @@ void taskbar_render(int mouse_x, int mouse_y, const rtc_time_t* t) {
         if (svg && gfx_icon(svg, 24) >= 0) {
             gfx_icon_draw(icon_x, icon_y, svg, 24, tint);
         } else {
-            // В программе нет значка — рисуем тот, что прислало её окно
-            const uint16_t* ico = (win && win->has_icon && win->icon) ? win->icon : icon_placeholder;
-            gfx_draw_mono_icon(x + (DOCK_ITEM_W - 16) / 2, bar_y + DOCK_ICON_Y, ico, tint, 0, 0);
+            // Значок Telegram (бумажный самолётик в фирменном голубом цвете)
+            int is_tg = 0;
+            const char* chk = svg ? svg : (win ? win->title : 0);
+            if (chk) {
+                for (int k = 0; chk[k]; k++) {
+                    if ((chk[k] == 't' || chk[k] == 'T') &&
+                        (chk[k+1] == 'e' || chk[k+1] == 'E') &&
+                        (chk[k+2] == 'l' || chk[k+2] == 'L') &&
+                        (chk[k+3] == 'e' || chk[k+3] == 'E') &&
+                        (chk[k+4] == 'g' || chk[k+4] == 'G')) { is_tg = 1; break; }
+                }
+            }
+            if (is_tg) {
+                static const uint16_t icon_tg[16] = {
+                    0x0000, 0x0006, 0x001E, 0x007E, 0x01FE, 0x07FE, 0x1FFE, 0x7FFC,
+                    0x3FF8, 0x07F8, 0x06F8, 0x0670, 0x0430, 0x0010, 0x0000, 0x0000
+                };
+                gfx_draw_mono_icon(x + (DOCK_ITEM_W - 16) / 2, bar_y + DOCK_ICON_Y, icon_tg, 0x2AABEE, 0, 0);
+            } else {
+                // В программе нет значка — рисуем тот, что прислало её окно
+                const uint16_t* ico = (win && win->has_icon && win->icon) ? win->icon : icon_placeholder;
+                gfx_draw_mono_icon(x + (DOCK_ITEM_W - 16) / 2, bar_y + DOCK_ICON_Y, ico, tint, 0, 0);
+            }
         }
 
         // Запущенная программа отмечена полоской снизу, как в Plasma

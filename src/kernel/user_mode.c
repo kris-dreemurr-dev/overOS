@@ -1485,7 +1485,20 @@ case 31: { // sys_execve(const char* filename, const char* args)
             fs_lock();
             uint32_t fsz = fs_file_size(kpath);
             fs_unlock();
-            if (fsz > (2U * 1024U * 1024U) && !s_bg_pending) {
+            if (fsz > (2U * 1024U * 1024U)) {
+                if (s_bg_pending) return 1; // уже загружается в фоне — не плодим дубли!
+                // Защита от запуска второго экземпляра telegram.elf при двойном клике
+                const char* bn = kpath;
+                for (const char* q = kpath; *q; q++) if (*q == '/') bn = q + 1;
+                if (bn[0] == 't' && bn[1] == 'e' && bn[2] == 'l' && bn[3] == 'e' && bn[4] == 'g') {
+                    static sched_proc_info_t plist[32];
+                    int np = sched_task_list(plist, 32);
+                    for (int i = 0; i < np; i++) {
+                        if (plist[i].name[0] == 't' && plist[i].name[1] == 'e' &&
+                            plist[i].name[2] == 'l' && plist[i].name[3] == 'e' &&
+                            plist[i].name[4] == 'g') return 1;
+                    }
+                }
                 for (int i = 0; i < OV_PATH_MAX; i++) { s_bg_path[i] = kpath[i]; if (!kpath[i]) break; }
                 for (int i = 0; i < OV_PATH_MAX; i++) { s_bg_arg[i]  = karg[i];  if (!karg[i])  break; }
                 s_bg_uid = uid;

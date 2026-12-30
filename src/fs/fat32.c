@@ -156,16 +156,37 @@ void fat32_vol_label(int vol, char* out, int max) {
     out[p] = '\0';
 }
 
+// 64 КБ кэш окна таблицы FAT (128 секторов = 16384 кластера = 256 МБ за 1 чтение!)
+static const void* s_fat_win_vol = 0;
+static uint32_t    s_fat_win_lba = 0xFFFFFFFF;
+static uint32_t    s_fat_win_cnt = 0;
+static uint8_t     s_fat_win_buf[65536] __attribute__((aligned(64)));
+
+static inline void fat32_fat_win_invalidate(void) {
+    s_fat_win_lba = 0xFFFFFFFF;
+    s_fat_win_cnt = 0;
+}
+
 static uint32_t fat32_get_next_cluster(uint32_t cluster) {
     uint32_t fat_offset = cluster * 4;
     uint32_t fat_sector = g_fat_lba + (fat_offset / 512);
     uint32_t entry_offset = fat_offset % 512;
 
-    if (fat_sector != g_cached_fat_sec32) {
-        if (!usb_blk_read_sectors(fat_sector, 1, g_cached_fat_buf32)) return 0x0FFFFFFF;
-        g_cached_fat_sec32 = fat_sector;
+    if (s_fat_win_vol != (const void*)V || s_fat_win_lba == 0xFFFFFFFF ||
+        fat_sector < s_fat_win_lba || fat_sector >= s_fat_win_lba + s_fat_win_cnt) {
+        uint32_t fat_end = g_fat_lba + g_bpb32.sectors_per_fat_32;
+        uint32_t win_base = fat_sector & ~127U;
+        if (win_base < g_fat_lba) win_base = g_fat_lba;
+        uint32_t cnt = 128;
+        if (win_base + cnt > fat_end) cnt = fat_end - win_base;
+        if (cnt == 0) cnt = 1;
+        if (!usb_blk_read_sectors(win_base, cnt, s_fat_win_buf)) return 0x0FFFFFFF;
+        s_fat_win_vol = (const void*)V;
+        s_fat_win_lba = win_base;
+        s_fat_win_cnt = cnt;
     }
-    uint32_t next = *(uint32_t*)&g_cached_fat_buf32[entry_offset];
+    uint32_t byte_off = (fat_sector - s_fat_win_lba) * 512U + entry_offset;
+    uint32_t next = *(uint32_t*)&s_fat_win_buf[byte_off];
     return next & 0x0FFFFFFF;
 }
 
@@ -190,6 +211,7 @@ static void fat32_fsinfo_invalidate(void) {
 static void fat32_set_cluster(uint32_t cluster, uint32_t value) {
     fat32_fsinfo_invalidate();
     g_cached_fat_sec32 = 0xFFFFFFFF; // Сброс кэша чтения
+    fat32_fat_win_invalidate();
     uint32_t fat_offset = cluster * 4;
     uint32_t fat_sector = g_fat_lba + (fat_offset / 512);
     uint32_t entry_offset = fat_offset % 512;
@@ -216,6 +238,7 @@ static void fat32_wfat_flush(void) {
             usb_blk_write_sectors(target_sec, 1, g_wfat_buf);
         }
         g_cached_fat_sec32 = 0xFFFFFFFF;
+        fat32_fat_win_invalidate();
     }
     g_wfat_dirty = 0;
     g_wfat_sec   = 0xFFFFFFFF;
@@ -678,8 +701,9 @@ int fat32_change_dir(const char* name) {
                 }
                 short_name[sp] = '\0';
 
-                // Сверяем имя без учёта регистра только для папок
-                if ((strcasecmp(filename, clean_name) == 0 || strcasecmp(short_name, clean_name) == 0 || compare_83(entry, name83))
+                // Сверяем имя без учёта регистра только для папок (compare_83 только для валидных 8.3 имён!)
+                if ((strcasecmp(filename, clean_name) == 0 || strcasecmp(short_name, clean_name) == 0 ||
+                     (is_valid_83(clean_name) && compare_83(entry, name83)))
                     && (entry->attributes & 0x10)) {
                     
                     uint32_t target_cluster = ((uint32_t)entry->cluster_high << 16) | entry->cluster_low;
@@ -983,7 +1007,8 @@ static int fat32_entry_exists(const char* name) {
                 }
                 short_name[sp] = '\0';
 
-                if (strcasecmp(filename, clean) == 0 || strcasecmp(short_name, clean) == 0 || compare_83(entry, name83)) {
+                if (strcasecmp(filename, clean) == 0 || strcasecmp(short_name, clean) == 0 ||
+                    (is_valid_83(clean) && compare_83(entry, name83))) {
                     lfn_reset();
                     return 1;
                 }
@@ -1380,7 +1405,8 @@ int fat32_remove_file(const char* name) {
                 }
                 short_name[sp] = '\0';
 
-                if (strcasecmp(filename, filename_only) == 0 || strcasecmp(short_name, filename_only) == 0 || compare_83(entry, name83)) {
+                if (strcasecmp(filename, filename_only) == 0 || strcasecmp(short_name, filename_only) == 0 ||
+                    (is_valid_83(filename_only) && compare_83(entry, name83))) {
                     target_lba = cluster_lba + s;
                     entry_index = i;
                     start_cluster = ((uint32_t)entry->cluster_high << 16) | entry->cluster_low;
@@ -1553,7 +1579,8 @@ int fat32_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_
                     filename[p] = '\0';
                 }
 
-                if (strcasecmp(filename, filename_only) == 0 || compare_83(entry, name83)) {
+                if (strcasecmp(filename, filename_only) == 0 ||
+                    (is_valid_83(filename_only) && compare_83(entry, name83))) {
                     entry->cluster_low = first_cluster & 0xFFFF;
                     entry->cluster_high = (first_cluster >> 16) & 0xFFFF;
                     entry->file_size = bytes_to_write;
@@ -1632,7 +1659,8 @@ static int fat32_find_entry_in_dir(uint32_t dir_cluster, const char* name, fat_d
                 }
                 short_name[sp] = '\0';
 
-                if (strcasecmp(filename, name) == 0 || strcasecmp(short_name, name) == 0 || compare_83(entry, name83)) {
+                if (strcasecmp(filename, name) == 0 || strcasecmp(short_name, name) == 0 ||
+                    (is_valid_83(name) && compare_83(entry, name83))) {
                     if (out_entry) *out_entry = *entry;
                     lfn_reset();
                     return 1;

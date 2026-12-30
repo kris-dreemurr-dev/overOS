@@ -879,7 +879,7 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
         }
         return -L_EINVAL;
     }
-    if ((fd == 1 || fd == 2) && me && me->tty_id == 0 && ipc_lookup("desktop") > 0) {
+    if ((fd == 1 || fd == 2) && me && me->tty_id <= 0 && ipc_lookup("desktop") > 0) {
         // Буферизуем логи в ОЗУ и сбрасываем в /tmp/app.log только раз в 4 КБ,
         // чтобы не тормозить рабочий стол синхронными записями на USB на каждой строке!
         static uint8_t s_log_buf[32768];
@@ -1151,6 +1151,144 @@ static int64_t lsys_brk(task_t* me, uint64_t new_brk) {
     return (int64_t)leader->heap_end;
 }
 
+// =============================================================================
+// Demand Paging (ленивая подкачка страниц по #PF для крупных ELF и mmap(fd))
+// Вместо чтения всех 266 МБ telegram.elf + 32 МБ libicudata.so с USB при старте,
+// страницы подгружаются кластерами по 64 КБ только при реальном обращении!
+// =============================================================================
+#define LINUX_MAX_VMAS 256
+
+typedef struct {
+    uint64_t cr3;
+    uint64_t va_start;
+    uint64_t va_end;
+    uint64_t file_off;
+    uint64_t file_end;
+    uint32_t vmm_flags;
+    char     path[128];
+    uint8_t  used;
+} linux_vma_t;
+
+static linux_vma_t s_vmas[LINUX_MAX_VMAS];
+static uint8_t     s_dp_buf[262144] __attribute__((aligned(64)));
+
+void linux_vma_clear(uint64_t cr3) {
+    for (int i = 0; i < LINUX_MAX_VMAS; i++) {
+        if (s_vmas[i].used && s_vmas[i].cr3 == cr3) s_vmas[i].used = 0;
+    }
+}
+
+void linux_vma_unmap(uint64_t cr3, uint64_t va_start, uint64_t va_end) {
+    for (int i = 0; i < LINUX_MAX_VMAS; i++) {
+        if (!s_vmas[i].used || s_vmas[i].cr3 != cr3) continue;
+        uint64_t s = s_vmas[i].va_start, e = s_vmas[i].va_end;
+        if (va_end <= s || va_start >= e) continue;
+        if (va_start <= s && va_end >= e) {
+            s_vmas[i].used = 0;
+        } else if (va_start <= s) {
+            uint64_t delta = va_end - s;
+            s_vmas[i].va_start = va_end;
+            s_vmas[i].file_off += delta;
+        } else if (va_end >= e) {
+            s_vmas[i].va_end = va_start;
+        } else {
+            int free_slot = -1;
+            for (int k = 0; k < LINUX_MAX_VMAS; k++) if (!s_vmas[k].used) { free_slot = k; break; }
+            if (free_slot >= 0) {
+                s_vmas[free_slot] = s_vmas[i];
+                s_vmas[free_slot].va_start = va_end;
+                s_vmas[free_slot].file_off += (va_end - s);
+            }
+            s_vmas[i].va_end = va_start;
+        }
+    }
+}
+
+int linux_vma_register(uint64_t cr3, uint64_t va_start, uint64_t va_end,
+                       uint64_t file_off, uint64_t file_len, uint32_t vmm_flags, const char* path) {
+    if (va_end <= va_start || !path || !path[0]) return 0;
+    linux_vma_unmap(cr3, va_start, va_end);
+    for (int i = 0; i < LINUX_MAX_VMAS; i++) {
+        if (!s_vmas[i].used) {
+            s_vmas[i].cr3       = cr3;
+            s_vmas[i].va_start  = va_start;
+            s_vmas[i].va_end    = va_end;
+            s_vmas[i].file_off  = file_off;
+            s_vmas[i].file_end  = file_off + file_len;
+            s_vmas[i].vmm_flags = vmm_flags;
+            copy_cstr(s_vmas[i].path, path, sizeof(s_vmas[i].path));
+            s_vmas[i].used      = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static linux_vma_t* linux_vma_find(uint64_t cr3, uint64_t va) {
+    for (int i = 0; i < LINUX_MAX_VMAS; i++) {
+        if (s_vmas[i].used && s_vmas[i].cr3 == cr3 &&
+            va >= s_vmas[i].va_start && va < s_vmas[i].va_end) {
+            return &s_vmas[i];
+        }
+    }
+    return NULL;
+}
+
+int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
+    if (err_code & 1ULL) return 0;
+    task_t* me = sched_get_current_task();
+    if (!me || !me->cr3) return 0;
+    linux_vma_t* vma = linux_vma_find(me->cr3, cr2);
+    if (!vma) return 0;
+
+    uint64_t v_start = vma->va_start;
+    uint64_t v_end   = vma->va_end;
+    uint64_t v_foff  = vma->file_off;
+    uint64_t v_fend  = vma->file_end;
+    uint32_t v_flags = vma->vmm_flags;
+    char v_path[128];
+    copy_cstr(v_path, vma->path, sizeof(v_path));
+
+    uint64_t c_start = cr2 & ~0x3FFFFULL; // кластер подкачки 256 КБ (ровно 1 xHCI USB 3.0 burst!)
+    if (c_start < v_start) c_start = v_start;
+    uint64_t c_end = c_start + 262144ULL;
+    if (c_end > v_end) c_end = v_end;
+
+    // Разрешаем прерывания на время чтения с USB, чтобы курсор и таймер не замирали!
+    __asm__ volatile("sti");
+    fs_lock();
+    uint64_t c_len = c_end - c_start;
+    uint64_t f_start = v_foff + (c_start - v_start);
+    uint64_t rd_got = 0;
+    if (f_start < v_fend) {
+        uint64_t want = v_fend - f_start;
+        if (want > c_len) want = c_len;
+        int r = fs_read_at(v_path, (uint32_t)f_start, s_dp_buf, (uint32_t)want);
+        if (r > 0) rd_got = (uint64_t)r;
+    }
+    if (rd_got < c_len) bzero_local(s_dp_buf + rd_got, c_len - rd_got);
+
+    uint64_t* pml4 = (uint64_t*)me->cr3;
+    for (uint64_t va = c_start; va < c_end; va += 4096ULL) {
+        if (!vmm_page_present(pml4, va)) {
+            void* phys = pmm_alloc_page();
+            if (!phys) { fs_unlock(); return 0; }
+            uint8_t* dst = (uint8_t*)PHYS_TO_VIRT(phys);
+            const uint8_t* src = s_dp_buf + (va - c_start);
+            uint64_t q = 512;
+            void* d = dst; const void* s = src;
+            __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(q) :: "memory");
+            if (!vmm_map_page(pml4, va, (uint64_t)phys, v_flags)) {
+                pmm_free_page(phys);
+                fs_unlock();
+                return 0;
+            }
+        }
+    }
+    fs_unlock();
+    return 1;
+}
+
 static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
                          uint64_t flags, int64_t fd, uint64_t off) {
     if (!me || len == 0) return -L_EINVAL;
@@ -1200,6 +1338,22 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
     }
 
     uint64_t* pml4 = (uint64_t*)me->cr3;
+
+    // 2. Крупный файловый mmap (>= 2 МБ, например libicudata.so 32 МБ / libQt6Gui.so / libLLVM.so):
+    // регистрируем как Demand-Paged VMA — 0 мс при mmap(), кластеры по 256 КБ подгружаются по #PF!
+    if (!is_anon && fd >= 0 && fd < MAX_FD && len >= (2ULL * 1024ULL * 1024ULL) && (off & 4095ULL) == 0 && (prot & 1U)) {
+        file_descriptor_t** fdt = sched_fd_table(me);
+        file_descriptor_t* f = fdt ? fdt[fd] : NULL;
+        if (!f || !f->node || !f->node->ops || !f->node->ops->read) return -L_EBADF;
+        if (is_fixed) vmm_unmap_free_range(pml4, base, pages);
+        if (linux_vma_register(me->cr3, base, base + pages * 4096ULL,
+                               off, len, VMM_FLAG_USER | VMM_FLAG_WRITABLE, f->node->name)) {
+            return (int64_t)base;
+        }
+    }
+
+    if (is_fixed) linux_vma_unmap(me->cr3, base, base + pages * 4096ULL);
+
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t va = base + i * 4096ULL;
         if (!is_fixed || !vmm_page_present(pml4, va)) {
@@ -1526,6 +1680,8 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                 for (uint64_t i = 0; i < pages; i++) {
                     uint64_t va = a1 + i * 4096ULL;
                     if (!vmm_page_present(pml4, va)) {
+                        // Не затираем нулями ещё не подкачанные страницы файловой VMA (RELRO)!
+                        if (linux_vma_find(me->cr3, va)) continue;
                         void* phys = pmm_alloc_page();
                         if (!phys) return -L_ENOMEM;
                         bzero_local((void*)PHYS_TO_VIRT(phys), 4096);
@@ -1545,6 +1701,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (a1 & 0xFFFULL) return -L_EINVAL;
             if (a2 == 0) return 0;
             uint64_t pages = (a2 + 4095ULL) / 4096ULL;
+            linux_vma_unmap(me->cr3, a1, a1 + pages * 4096ULL);
             vmm_unmap_free_range((uint64_t*)me->cr3, a1, pages);
             return 0;
         }
@@ -2048,7 +2205,10 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         }
 
         case 231: { // exit_group(code) — завершает все потоки процесса
-            if (me) sched_kill_thread_group((uint64_t)task_tgid(me), me->pid);
+            if (me) {
+                linux_vma_clear(me->cr3);
+                sched_kill_thread_group((uint64_t)task_tgid(me), me->pid);
+            }
             if (me && me->is_process) sched_exit_current((int)a1);
             return 0;
         }
@@ -2060,9 +2220,9 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (!vmm_user_range_ok(a1, sizeof(linux_utsname_t))) return -L_EFAULT;
             linux_utsname_t* u = (linux_utsname_t*)a1;
             bzero_local(u, sizeof(*u));
-            copy_cstr(u->sysname,    "overOS",                    65);
+            copy_cstr(u->sysname,    "Linux",                     65);
             copy_cstr(u->nodename,   "overos",                    65);
-            copy_cstr(u->release,    "6.12-overOS-posix",         65);
+            copy_cstr(u->release,    "6.12.0-overOS",             65);
             copy_cstr(u->version,    "#1 overOS Linux-ABI x86_64",65);
             copy_cstr(u->machine,    "x86_64",                    65);
             copy_cstr(u->domainname, "(none)",                    65);
@@ -2695,18 +2855,21 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (!a5 || !vmm_user_range_ok(a5, 256)) return -L_EFAULT;
             const char* p = (const char*)a2;
             uint64_t sz = 0;
+            uint64_t ino = 100;
             int is_dir = 0, exists = 0;
             if (p && vmm_user_range_ok((uint64_t)p, 1) && p[0]) {
                 fs_lock();
                 if (fs_dir_exists(p)) { exists = 1; is_dir = 1; }
                 else if (fs_file_exists(p)) { exists = 1; sz = fs_file_size(p); }
                 fs_unlock();
+                ino = hash_path_ino(p);
             } else if ((int)a1 >= 0 && (int)a1 < MAX_FD) {
                 file_descriptor_t** fdt = sched_fd_table(me);
                 if (fdt && fdt[(int)a1] && fdt[(int)a1]->node) {
                     exists = 1;
                     is_dir = (fdt[(int)a1]->node->type == VFS_DIRECTORY);
                     sz = fdt[(int)a1]->node->size;
+                    ino = hash_path_ino(fdt[(int)a1]->node->name);
                 }
             }
             if (!exists) return -L_ENOENT;
@@ -2715,10 +2878,11 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             *(uint32_t*)(stx + 0)  = 0x7FFU;                              // stx_mask
             *(uint32_t*)(stx + 4)  = 4096;                                // stx_blksize
             *(uint32_t*)(stx + 16) = 1;                                   // stx_nlink
-            *(uint16_t*)(stx + 28) = is_dir ? 0040755 : 0100644;          // stx_mode
-            *(uint64_t*)(stx + 32) = 100;                                 // stx_ino
+            *(uint16_t*)(stx + 28) = is_dir ? 0040755 : 0100755;          // stx_mode
+            *(uint64_t*)(stx + 32) = ino ? ino : 100;                     // stx_ino (уникальный для каждого JAR!)
             *(uint64_t*)(stx + 40) = sz;                                  // stx_size
             *(uint64_t*)(stx + 48) = (sz + 511) / 512;                    // stx_blocks
+            *(uint32_t*)(stx + 136) = 1;                                  // stx_dev_major
             return 0;
         }
 

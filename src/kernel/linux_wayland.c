@@ -78,6 +78,7 @@ typedef struct {
     uint32_t frame_cb_id;
     uint32_t serial;
     int      configured;
+    int      win_creating;
     int      csd;               // 1 = клиентские декорации (Qt6/GTK3/Telegram): без системной шапки
     int      pointer_inside;
     int      kbd_focused;
@@ -287,30 +288,35 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
 
     int32_t eff_w = (b->stride >= b->w * 4 && (b->stride & 3) == 0) ? (b->stride / 4) : b->w;
     if (c->win_id < 0) {
-        shm_grant(me, b->shm_id, c->desktop_pid);
-        wp_create_t cr;
-        wl_zero(&cr, sizeof(cr));
-        cr.type   = WP_CREATE;
-        cr.shm_id = b->shm_id;
-        cr.w      = eff_w;
-        cr.h      = b->h;
-        cr.flags  = WP_FLAG_RESIZABLE | (c->csd ? WP_FLAG_BORDERLESS : 0);
-        const char* t = c->title[0] ? c->title : "Wayland ELF";
-        for (int i = 0; t[i] && i < 63; i++) cr.title[i] = t[i];
-        const char* app = "elf-wayland";
-        for (int i = 0; app[i] && i < 23; i++) cr.app[i] = app[i];
+        if (!c->win_creating) {
+            shm_grant(me, b->shm_id, c->desktop_pid);
+            wp_create_t cr;
+            wl_zero(&cr, sizeof(cr));
+            cr.type   = WP_CREATE;
+            cr.shm_id = b->shm_id;
+            cr.w      = eff_w;
+            cr.h      = b->h;
+            cr.flags  = WP_FLAG_RESIZABLE | (c->csd ? WP_FLAG_BORDERLESS : 0);
+            const char* t = c->title[0] ? c->title : "Wayland ELF";
+            for (int i = 0; t[i] && i < 63; i++) cr.title[i] = t[i];
+            const char* app = "elf-wayland";
+            for (int i = 0; app[i] && i < 23; i++) cr.app[i] = app[i];
 
-        if (ipc_send(me, c->desktop_pid, &cr, sizeof(cr)) == 0) {
+            if (ipc_send(me, c->desktop_pid, &cr, sizeof(cr)) == 0) {
+                c->win_creating = 1;
+                c->win_w        = eff_w;
+                c->win_h        = b->h;
+                c->win_shm_id   = b->shm_id;
+            }
+        }
+        if (c->win_creating) {
             ipc_msg_t rep;
-            for (int tries = 0; tries < 8 && c->win_id < 0; tries++) {
-                if (ipc_recv(me, &rep, 500) <= 0) break;
+            for (int tries = 0; tries < 16 && c->win_id < 0; tries++) {
+                if (ipc_recv(me, &rep, 200) <= 0) break;
                 if (rep.len >= sizeof(wp_created_t)) {
                     const wp_created_t* r = (const wp_created_t*)rep.data;
                     if (r->type == WP_CREATED) {
-                        c->win_id     = r->win;
-                        c->win_w      = eff_w;
-                        c->win_h      = b->h;
-                        c->win_shm_id = b->shm_id;
+                        c->win_id = r->win;
                         break;
                     }
                 }

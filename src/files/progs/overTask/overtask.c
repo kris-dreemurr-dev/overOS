@@ -161,11 +161,14 @@ static void refresh(void) {
         for (int k = 0; k < s_prev_n; k++)
             if (s_prev_pid[k] == s_proc[i].pid) { prev = s_prev_cpu[k]; break; }
         uint64_t d = (s_proc[i].cpu_ms > prev) ? (s_proc[i].cpu_ms - prev) : 0;
+        if (d > dt * 4) d = dt; // защита от переполнения на только что созданном процессе
         int pct = dt ? (int)((d * 100) / dt) : 0;
+        if (pct < 0) pct = 0;
         s_cpu_pct[i] = pct > 100 ? 100 : pct;
         if (s_proc[i].pid != 0) busy += d;      // pid 0 — простой системы
     }
     s_cpu_total = dt ? (int)((busy * 100) / dt) : 0;
+    if (s_cpu_total < 0) s_cpu_total = 0;
     if (s_cpu_total > 100) s_cpu_total = 100;
 
     s_prev_n = s_count;

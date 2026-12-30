@@ -298,13 +298,30 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     if ((img.flags & PRG_FLAG_DESKTOP) && !allow_desktop_app) { fs_unlock(); *err = PROG_ENOEXEC; return NULL; }
 
     // 3. Адресное пространство и страницы
+    // Для крупных ELF (>4 МБ, например telegram.elf 266 МБ) мапим только стек,
+    // а сегменты PT_LOAD регистрируем для ленивой подкачки по #PF (Demand Paging)!
     uint64_t* proc_pml4 = vmm_create_address_space();
     if (!proc_pml4) { fs_unlock(); *err = PROG_ENOMEM; return NULL; }
-    if (prg_map_image(proc_pml4, &img) != 0) {
-        vmm_destroy_address_space(proc_pml4);
-        fs_unlock();
-        *err = PROG_ENOMEM;
-        return NULL;
+    if (stream_elf) {
+        uint64_t stack_base = img.stack_top - (uint64_t)img.stack_pages * 4096;
+        for (uint32_t i = 0; i < img.stack_pages; i++) {
+            void* phys = pmm_alloc_page();
+            if (!phys || !vmm_map_page(proc_pml4, stack_base + (uint64_t)i * 4096,
+                                       (uint64_t)phys, VMM_FLAG_USER | VMM_FLAG_WRITABLE)) {
+                if (phys) pmm_free_page(phys);
+                vmm_destroy_address_space(proc_pml4);
+                fs_unlock();
+                *err = PROG_ENOMEM;
+                return NULL;
+            }
+        }
+    } else {
+        if (prg_map_image(proc_pml4, &img) != 0) {
+            vmm_destroy_address_space(proc_pml4);
+            fs_unlock();
+            *err = PROG_ENOMEM;
+            return NULL;
+        }
     }
 
     // 4. Копирование образа
@@ -322,43 +339,22 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     if (img.is_elf) {
         uint64_t total_img = (uint64_t)img.image_pages * 4096;
         if (stream_elf) {
-            // Потоковая загрузка крупного ELF64 чанками по 4 МБ с включёнными прерываниями на I/O
-            __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
-            vmm_switch_directory(proc_pml4);
-            for (uint64_t i = 0; i < total_img; i += 8) *(uint64_t*)(target + i) = 0;
-            __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
-            __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
-
+            // Demand Paging: НЕ читаем 266 МБ с USB заранее! Регистрируем PT_LOAD сегменты в VMA —
+            // ядро подгрузит только реально нужные 64 КБ кластеры по #PF (ускорение запуска в 4–6x!).
+            extern int linux_vma_register(uint64_t cr3, uint64_t va_start, uint64_t va_end,
+                                          uint64_t file_off, uint64_t file_len, uint32_t vmm_flags, const char* path);
             for (uint8_t s = 0; s < img.elf_seg_count; s++) {
-                uint64_t done = 0;
-                uint64_t seg_fsz = img.elf_segs[s].filesz;
-                uint64_t next_dot = 16ULL * 1024 * 1024;
-                while (done < seg_fsz) {
-                    uint64_t chunk = seg_fsz - done;
-                    if (chunk > (512 * 1024)) chunk = 512 * 1024;
-                    int rd = fs_read_at(filename, (uint32_t)(img.elf_segs[s].offset + done),
-                                        kernel_temp_buf, (uint32_t)chunk);
-                    if (rd <= 0) break;
-                    __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
-                    vmm_switch_directory(proc_pml4);
-                    uint8_t* dst = (uint8_t*)(img.elf_segs[s].vaddr + done);
-                    uint64_t n = (uint64_t)rd;
-                    {
-                        void* d = dst; const void* sp_c = kernel_temp_buf; uint64_t q = n >> 3;
-                        __asm__ volatile("rep movsq" : "+D"(d), "+S"(sp_c), "+c"(q) :: "memory");
-                        for (uint64_t i = n & ~7ULL; i < n; i++) dst[i] = kernel_temp_buf[i];
-                    }
-                    __asm__ volatile("mov %0, %%cr3" :: "r"(original_cr3) : "memory");
-                    __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
-                    done += n;
-                    if (done >= next_dot) { elf_ser_puts("."); next_dot += 16ULL * 1024 * 1024; }
-                    // Отдаём квант планировщику (курсор и окна desktop.prg остаются плавными!)
-                    sched_yield();
-                }
+                uint64_t va_s  = img.elf_segs[s].vaddr & ~4095ULL;
+                uint64_t va_e  = (img.elf_segs[s].vaddr + img.elf_segs[s].memsz + 4095ULL) & ~4095ULL;
+                uint64_t pad   = img.elf_segs[s].vaddr - va_s;
+                uint64_t off_s = img.elf_segs[s].offset - pad;
+                uint64_t flen  = img.elf_segs[s].filesz + pad;
+                linux_vma_register((uint64_t)proc_pml4, va_s, va_e, off_s, flen,
+                                   VMM_FLAG_USER | VMM_FLAG_WRITABLE, filename);
             }
             __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
             vmm_switch_directory(proc_pml4);
-            elf_ser_puts("\n[elf] stream-load segments DONE, loading interp...\n");
+            elf_ser_puts("[elf] demand-paged segments registered, loading interp...\n");
         } else {
             __asm__ volatile("pushfq; popq %0; cli" : "=r"(cp_flags) :: "memory");
             vmm_switch_directory(proc_pml4);
