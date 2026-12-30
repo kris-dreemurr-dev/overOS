@@ -450,10 +450,11 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
             c->pointer_id = w[0];
         } else if (op == 1 && pay_len >= 4) { // get_keyboard(id)
             c->keyboard_id = w[0];
-            // wl_keyboard.repeat_info (op 5): rate=15, delay=600 (не срабатывает на коротких паузах)
+            // wl_keyboard.repeat_info (op 5): rate=0 отключает клиентский таймер автоповтора Qt6,
+            // чтобы при лаге 1 нажатие НИКОГДА не спамило "111111111" (реальный повтор даёт PS/2)
             emit_event_hdr(c, c->keyboard_id, 5, 16);
-            out_push_u32(c, 15);
-            out_push_u32(c, 600);
+            out_push_u32(c, 0);
+            out_push_u32(c, 0);
         }
         return;
     }
