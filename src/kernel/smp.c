@@ -638,6 +638,7 @@ int smp_ap_futex_wait(uint64_t uaddr, uint32_t expected, int timeout_ms) {
     if (!vmm_user_range_ok(uaddr, 4)) return -14;
     volatile uint32_t* p = (volatile uint32_t*)uaddr;
     if (*p != expected) return -11; // EAGAIN
+    if (timeout_ms == 0) return -110; // ETIMEDOUT
     __atomic_store_n(&c->wait_addr, uaddr, __ATOMIC_SEQ_CST);
     uint64_t dl = timeout_ms > 0 ? tsc_deadline((uint32_t)timeout_ms) : 0;
     while (*p == expected) {

@@ -116,6 +116,7 @@ static int futex_wake_addr(uint64_t cr3, uint64_t uaddr, int max_wake) {
 static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int timeout_ms) {
     if (!vmm_user_range_ok(uaddr, 4)) return -14;
     if (*(volatile uint32_t*)uaddr != expected) return -11; // EAGAIN
+    if (timeout_ms == 0) return -110; // ETIMEDOUT
     int slot = -1;
     for (int i = 0; i < FUTEX_MAX_WAITERS; i++) {
         if (!s_futex_waiters[i].used) { slot = i; break; }
@@ -128,17 +129,27 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
     s_futex_waiters[slot].task  = me;
 
     uint32_t start = timer_ticks;
+    int timed_out = 0;
     while (s_futex_waiters[slot].used) {
         if (*(volatile uint32_t*)uaddr != expected) break;
-        if (timeout_ms >= 0 && (int32_t)(timer_ticks - start) >= timeout_ms) break;
-        me->wake_tick  = timer_ticks + 5;
+        if (timeout_ms >= 0 && (int32_t)(timer_ticks - start) >= timeout_ms) {
+            timed_out = 1;
+            break;
+        }
+        uint32_t step = 5;
+        if (timeout_ms > 0) {
+            int32_t rem = timeout_ms - (int32_t)(timer_ticks - start);
+            if (rem <= 0) { timed_out = 1; break; }
+            if ((uint32_t)rem < step) step = (uint32_t)rem;
+        }
+        me->wake_tick  = timer_ticks + step;
         me->wait_flags = WAIT_TIMER;
         me->state      = TASK_SLEEPING;
         sched_yield();
         me->wait_flags = 0;
     }
     s_futex_waiters[slot].used = 0;
-    return 0;
+    return timed_out ? -110 : 0; // -ETIMEDOUT при истечении таймаута
 }
 
 // Linux errno (отрицательные возвраты сисколлов)
@@ -1531,6 +1542,28 @@ static int64_t lsys_fstat(task_t* me, int fd, void* out) {
     return -L_EBADF;
 }
 
+static int futex_calc_timeout_ms(uint64_t op_flags, uint64_t ts_uaddr) {
+    if (!ts_uaddr || !vmm_user_range_ok(ts_uaddr, sizeof(linux_timespec_t))) return -1;
+    const linux_timespec_t* ts = (const linux_timespec_t*)ts_uaddr;
+    int64_t val_ms = ts->tv_sec * 1000LL + ts->tv_nsec / 1000000LL;
+    int op = (int)(op_flags & 0x7F);
+    if (op == 9) { // FUTEX_WAIT_BITSET: абсолютное время (CLOCK_REALTIME при 0x100, иначе CLOCK_MONOTONIC)
+        uint32_t t = timer_ticks;
+        int64_t now_ms = (op_flags & 0x100ULL)
+            ? ((int64_t)rtc_unix_time() * 1000LL + (int64_t)(t % 1000U))
+            : (int64_t)t;
+        int64_t diff = val_ms - now_ms;
+        if (diff <= 0) return 0;
+        if (diff > 600000LL) return 600000;
+        return (int)diff;
+    }
+    // FUTEX_WAIT: относительный таймаут
+    if (val_ms <= 0 && ts->tv_nsec > 0) return 1;
+    if (val_ms < 0) return 0;
+    if (val_ms > 600000LL) return 600000;
+    return (int)val_ms;
+}
+
 static int64_t linux_syscall_dispatch_inner(linux_regs_t* r);
 
 int64_t linux_syscall_dispatch(linux_regs_t* r) {
@@ -1571,12 +1604,7 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         if (nr == 202) { // futex на AP: WAIT/WAKE без удержания BKL во время сна!
             int op = (int)(r->rsi & 0x7F);
             if (op == 0 || op == 9) {
-                int tms = -1;
-                if (r->r10 && vmm_user_range_ok(r->r10, sizeof(linux_timespec_t))) {
-                    const linux_timespec_t* ts = (const linux_timespec_t*)r->r10;
-                    tms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
-                    if (tms < 1) tms = 1;
-                }
+                int tms = futex_calc_timeout_ms(r->rsi, r->r10);
                 return smp_ap_futex_wait(r->rdi, (uint32_t)r->rdx, tms);
             }
             if (op == 1 || op == 10) {
@@ -2198,8 +2226,9 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                         }
                         return (int64_t)n;
                     }
+                    if (rv < 0) return -L_ECONNREFUSED;
                     if (nonblock) return -L_EAGAIN;
-                    if ((int32_t)(timer_ticks - start) >= 5000) return -L_EAGAIN;
+                    if ((int32_t)(timer_ticks - start) >= 1500) return -L_EAGAIN;
                     sched_sleep_ms(5);
                 }
             }
@@ -2387,13 +2416,8 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
 
         case 202: { // futex(uaddr, op, val, timeout, ...) — реальная очередь ожидания FUTEX_WAIT / FUTEX_WAKE
             int op = (int)(a2 & 0x7F);
-            if (op == 0 || op == 9) { // FUTEX_WAIT / FUTEX_WAIT_BITSET
-                int tms = -1;
-                if (a4 && vmm_user_range_ok(a4, sizeof(linux_timespec_t))) {
-                    const linux_timespec_t* ts = (const linux_timespec_t*)a4;
-                    tms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
-                    if (tms < 1) tms = 1;
-                }
+            if (op == 0 || op == 9) { // FUTEX_WAIT (relative) / FUTEX_WAIT_BITSET (absolute!)
+                int tms = futex_calc_timeout_ms(a2, a4);
                 return futex_wait_addr(me, a1, (uint32_t)a3, tms);
             }
             if (op == 1 || op == 10) { // FUTEX_WAKE / FUTEX_WAKE_BITSET
