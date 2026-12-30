@@ -967,6 +967,7 @@ typedef struct {
     volatile uint32_t rx_tail;
     uint64_t          rx_phys;
     uint32_t          rx_pages;
+    uint8_t           ack_pending;
 } tcp_sock_t;
 
 static tcp_sock_t s_tcp_socks[TCP_MAX_SOCKS];
@@ -1075,25 +1076,33 @@ static void tcp_handle_rx(uint32_t src_ip, const uint8_t* seg, size_t len) {
                 if (seq == ts->rcv_nxt && ts->rx_phys) {
                     uint32_t space = TCP_RX_SIZE - (ts->rx_head - ts->rx_tail);
                     size_t take = (plen <= space) ? plen : space;
-                    uint8_t* rbuf = (uint8_t*)(DMAP_BASE + ts->rx_phys);
-                    for (size_t k = 0; k < take; k++) {
-                        rbuf[(ts->rx_head + k) & TCP_RX_MASK] = payload[k];
+                    if (take > 0) {
+                        uint8_t* rbuf = (uint8_t*)(DMAP_BASE + ts->rx_phys);
+                        uint32_t pos = ts->rx_head & TCP_RX_MASK;
+                        size_t first = TCP_RX_SIZE - pos;
+                        if (first > take) first = take;
+                        k_memcpy(rbuf + pos, payload, first);
+                        if (take > first) k_memcpy(rbuf, payload + first, take - first);
+                        ts->rx_head += (uint32_t)take;
+                        ts->rcv_nxt += (uint32_t)take;
                     }
-                    ts->rx_head += (uint32_t)take;
-                    ts->rcv_nxt += (uint32_t)take;
-                    need_ack = 1;
+                    ts->ack_pending = 1;
                 } else if ((int32_t)(seq - ts->rcv_nxt) < 0) {
                     int32_t skip = (int32_t)(ts->rcv_nxt - seq);
                     if (skip > 0 && (size_t)skip < plen && ts->rx_phys) {
                         size_t rem = plen - (size_t)skip;
                         uint32_t space = TCP_RX_SIZE - (ts->rx_head - ts->rx_tail);
                         size_t take = (rem <= space) ? rem : space;
-                        uint8_t* rbuf = (uint8_t*)(DMAP_BASE + ts->rx_phys);
-                        for (size_t k = 0; k < take; k++) {
-                            rbuf[(ts->rx_head + k) & TCP_RX_MASK] = payload[skip + k];
+                        if (take > 0) {
+                            uint8_t* rbuf = (uint8_t*)(DMAP_BASE + ts->rx_phys);
+                            uint32_t pos = ts->rx_head & TCP_RX_MASK;
+                            size_t first = TCP_RX_SIZE - pos;
+                            if (first > take) first = take;
+                            k_memcpy(rbuf + pos, payload + skip, first);
+                            if (take > first) k_memcpy(rbuf, payload + skip + first, take - first);
+                            ts->rx_head += (uint32_t)take;
+                            ts->rcv_nxt += (uint32_t)take;
                         }
-                        ts->rx_head += (uint32_t)take;
-                        ts->rcv_nxt += (uint32_t)take;
                     }
                     need_ack = 1;
                 } else {
@@ -1105,7 +1114,10 @@ static void tcp_handle_rx(uint32_t src_ip, const uint8_t* seg, size_t len) {
                 ts->state = TCPS_CLOSE_WAIT;
                 need_ack = 1;
             }
-            if (need_ack) tcp_send_seg(ts, TCP_ACK, 0, 0, ts->snd_nxt);
+            if (need_ack) {
+                ts->ack_pending = 0;
+                tcp_send_seg(ts, TCP_ACK, 0, 0, ts->snd_nxt);
+            }
         }
         return;
     }
@@ -1288,33 +1300,46 @@ static int64_t net_udp_ioctl(uint64_t op, uint64_t arg1, uint64_t arg2) {
         tcp_sock_t* ts = &s_tcp_socks[idx];
         if (ts->state != TCPS_ESTABLISHED) return -1;
 
+        // Конвейерная отправка окном до 16*MSS (~21.7 КБ) без паузы 4 мс на каждый сегмент!
+        const uint32_t max_burst = 16U * TCP_MSS;
         uint32_t sent = 0;
         while (sent < len) {
-            uint32_t chunk = len - sent;
-            if (chunk > TCP_MSS) chunk = TCP_MSS;
+            uint32_t burst = len - sent;
+            if (burst > max_burst) burst = max_burst;
 
             net_lock();
             if (ts->state != TCPS_ESTABLISHED) { net_unlock(); return -1; }
-            uint32_t seq0 = ts->snd_nxt;
-            uint32_t seq_end = seq0 + chunk;
+            uint32_t seq0    = ts->snd_nxt;
+            uint32_t seq_end = seq0 + burst;
             ts->snd_nxt = seq_end;
             net_unlock();
 
             int acked = 0;
             for (int retry = 0; retry < 8 && !acked; retry++) {
+                // Отправляем только ещё неподтверждённый хвост окна [cur_una, seq_end)
+                uint32_t cur_una = ts->snd_una;
+                uint32_t off = ((int32_t)(cur_una - seq0) > 0) ? (cur_una - seq0) : 0;
+                if (off >= burst) { acked = 1; break; }
+
                 net_lock();
                 if (ts->state != TCPS_ESTABLISHED) { net_unlock(); return -1; }
-                tcp_send_seg(ts, TCP_PSH | TCP_ACK, buf + sent, chunk, seq0);
+                for (uint32_t p = off; p < burst; p += TCP_MSS) {
+                    uint32_t seg_len = burst - p;
+                    if (seg_len > TCP_MSS) seg_len = TCP_MSS;
+                    uint8_t flags = TCP_ACK | ((p + seg_len >= burst) ? TCP_PSH : 0);
+                    tcp_send_seg(ts, flags, buf + sent + p, seg_len, seq0 + p);
+                }
                 net_unlock();
-                for (int w = 0; w < 50; w++) {
-                    g_api->sleep_ms(4);
+
+                for (int w = 0; w < 200; w++) {
                     net_poll();
                     if ((int32_t)(ts->snd_una - seq_end) >= 0) { acked = 1; break; }
                     if (ts->state == TCPS_CLOSED) return -1;
+                    g_api->sleep_ms(1);
                 }
             }
             if (!acked) return -1;
-            sent += chunk;
+            sent += burst;
         }
         return (int64_t)sent;
     }
@@ -1337,9 +1362,11 @@ static int64_t net_udp_ioctl(uint64_t op, uint64_t arg1, uint64_t arg2) {
         }
         uint32_t take = (avail < max_len) ? avail : max_len;
         const uint8_t* rbuf = (const uint8_t*)(DMAP_BASE + ts->rx_phys);
-        for (uint32_t k = 0; k < take; k++) {
-            out[k] = rbuf[(ts->rx_tail + k) & TCP_RX_MASK];
-        }
+        uint32_t pos = ts->rx_tail & TCP_RX_MASK;
+        uint32_t first = TCP_RX_SIZE - pos;
+        if (first > take) first = take;
+        k_memcpy(out, rbuf + pos, first);
+        if (take > first) k_memcpy(out + first, rbuf, take - first);
         ts->rx_tail += take;
         net_unlock();
         return (int64_t)take;
@@ -1463,6 +1490,14 @@ static void net_poll(void) {
                     }
                 }
             }
+        }
+    }
+
+    // Отложенные ACK — один общий ACK на весь burst принятых TCP-пакетов!
+    for (int i = 0; i < TCP_MAX_SOCKS; i++) {
+        if (s_tcp_socks[i].ack_pending && s_tcp_socks[i].state != TCPS_CLOSED) {
+            s_tcp_socks[i].ack_pending = 0;
+            tcp_send_seg(&s_tcp_socks[i], TCP_ACK, 0, 0, s_tcp_socks[i].snd_nxt);
         }
     }
 
