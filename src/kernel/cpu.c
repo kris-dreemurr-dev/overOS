@@ -285,6 +285,25 @@ void cpu_unleash(void) {
     }
 }
 
+// Безопасная настройка частот на AP-ядре (без трогания глобального g_msr_probe,
+// опираемся только на уже проверенный BSP режим)
+static inline void wrmsr_raw_ap(uint32_t msr, uint64_t val) {
+    __asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
+}
+
+void cpu_unleash_ap(void) {
+    if (s_cpu.is_intel) {
+        if (s_cpu.governor == CPU_GOV_PSTATE && s_cpu.has_eist && s_cpu.max_mhz > 0) {
+            uint64_t ratio = (uint64_t)(s_cpu.max_mhz / BCLK_MHZ);
+            wrmsr_raw_ap(MSR_PERF_CTL, ratio << 8);
+        }
+    } else if (s_cpu.is_amd) {
+        if (s_cpu.governor == CPU_GOV_PSTATE) {
+            wrmsr_raw_ap(MSR_AMD_PSTATE_CTL, 0);
+        }
+    }
+}
+
 // ---- Настоящая текущая частота --------------------------------------------
 // APERF считает такты на фактической частоте, MPERF — на паспортной.
 // Отношение даёт реальный множитель; окно измерения задаёт вызывающий.

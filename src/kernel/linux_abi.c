@@ -160,15 +160,22 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
             timed_out = 1;
             break;
         }
-        uint32_t step = 5;
+        uint32_t step = 1000; // при бесконечном ожидании — 1 Гц страховка вместо 200 Гц (5 мс)
         if (timeout_ms > 0) {
             int32_t rem = timeout_ms - (int32_t)(timer_ticks - start);
             if (rem <= 0) { timed_out = 1; break; }
-            if ((uint32_t)rem < step) step = (uint32_t)rem;
+            step = (uint32_t)rem;
         }
         me->wake_tick  = timer_ticks + step;
         me->wait_flags = WAIT_TIMER;
         me->state      = TASK_SLEEPING;
+        __sync_synchronize();
+        if (!s_futex_waiters[slot].used || s_futex_waiters[slot].gen != my_gen ||
+            *(volatile uint32_t*)uaddr != expected) {
+            me->state = TASK_RUNNING;
+            me->wait_flags = 0;
+            break;
+        }
         sched_yield();
         me->wait_flags = 0;
     }
@@ -670,7 +677,12 @@ int linux_signal_deliver_exception(uint64_t* exc_frame, int exc_no, uint64_t cr2
 // Безопасное копирование строк / буферов
 static void bzero_local(void* p, uint64_t n) {
     uint8_t* b = (uint8_t*)p;
-    for (uint64_t i = 0; i < n; i++) b[i] = 0;
+    uint64_t q = n >> 3;
+    if (q) {
+        __asm__ volatile("rep stosq" : "+D"(b), "+c"(q) : "a"(0ULL) : "memory");
+    }
+    uint64_t rem = n & 7ULL;
+    while (rem--) *b++ = 0;
 }
 
 static uint64_t cstr_len(const char* s) {
@@ -1353,7 +1365,7 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
         }
     }
     fs_unlock();
-    if (ok) smp_flush_space(me->cr3);
+    // На x86_64 отсутствующие страницы (non-present) не кэшируются в TLB -> IPI не нужен
     if (!on_ap) __asm__ volatile("cli");
     __asm__ volatile("fxrstor %0" :: "m"(fpu_save));
     return ok;
@@ -1422,7 +1434,11 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
         }
     }
 
-    if (is_fixed) linux_vma_unmap(me->cr3, base, base + pages * 4096ULL);
+    if (is_fixed) {
+        linux_vma_unmap(me->cr3, base, base + pages * 4096ULL);
+        // Один групповой protect (1 IPI вместо N IPI в цикле!) для уже отображённых PROT_NONE страниц
+        vmm_protect_range(pml4, base, pages, 3);
+    }
 
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t va = base + i * 4096ULL;
@@ -1435,8 +1451,7 @@ static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
                 return -L_ENOMEM;
             }
         } else {
-            // Страница уже есть (например, была зарезервирована с PROT_NONE) — делаем RW и зануляем
-            vmm_protect_range(pml4, va, 1, 3);
+            // Страница уже есть и права RW уже выставлены групповым vmm_protect_range выше
             bzero_local((void*)va, 4096);
         }
     }
@@ -1773,7 +1788,7 @@ static void prof_tick_record(task_t* me, uint64_t nr) {
 static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
     task_t* me = sched_get_current_task();
     uint64_t nr = r->rax;
-    if (!smp_on_ap()) prof_tick_record(me, nr);
+    (void)prof_tick_record; // отключено: синхронная запись /tmp/hotsys.txt на USB давала фризы каждые 8с
     uint64_t a1 = r->rdi, a2 = r->rsi, a3 = r->rdx;
     uint64_t a4 = r->r10, a5 = r->r8,  a6 = r->r9;
 

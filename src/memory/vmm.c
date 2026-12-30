@@ -215,10 +215,18 @@ int vmm_map_page(uint64_t* phys_pml4, uint64_t virt_addr, uint64_t phys_addr, ui
     }
 
     // 4. Уровень PT -> Физическая страница данных
+    uint64_t old_pte = pt[pt_i];
     pt[pt_i] = (phys_addr & ~0xFFF) | flags | VMM_FLAG_PRESENT;
 
-    // Сбрасываем кэш TLB
-    __asm__ __volatile__("invlpg (%0)" : : "r" (virt_addr) : "memory");
+    // На x86_64 отсутствующие (non-present) PTE не кэшируются в TLB, а при маппинге
+    // в чужой CR3 invlpg вообще бессмысленен — делаем invlpg только при замене present PTE в текущем CR3
+    if (old_pte & VMM_FLAG_PRESENT) {
+        uint64_t cur_cr3;
+        __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
+        if ((cur_cr3 & VMM_ADDR_MASK) == (uint64_t)phys_pml4) {
+            __asm__ volatile("invlpg (%0)" : : "r" (virt_addr) : "memory");
+        }
+    }
 
     return 1;
 }
@@ -495,6 +503,7 @@ uint32_t vmm_unmap_range(uint64_t* phys_pml4, uint64_t va, uint32_t pages) {
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     const int cur = (cr3 & 0x000FFFFFFFFFF000ULL) == (uint64_t)phys_pml4;
+    const int bulk = (pages > 64);
     uint32_t n = 0;
     for (uint32_t i = 0; i < pages; i++) {
         uint64_t a = va + (uint64_t)i * 4096;
@@ -509,10 +518,13 @@ uint32_t vmm_unmap_range(uint64_t* phys_pml4, uint64_t va, uint32_t pages) {
         uint64_t* pt = (uint64_t*)PHYS_TO_VIRT(e & 0x000FFFFFFFFFF000ULL);
         if (!(pt[PT_INDEX(a)] & VMM_FLAG_PRESENT)) continue;
         pt[PT_INDEX(a)] = 0;
-        if (cur) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
+        if (cur && !bulk) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
         n++;
     }
-    if (n) smp_flush_space((uint64_t)phys_pml4);   // у рабочих ядер эти страницы ещё в TLB
+    if (n) {
+        if (cur && bulk) __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        smp_flush_space((uint64_t)phys_pml4);   // у рабочих ядер эти страницы ещё в TLB
+    }
     return n;
 }
 
@@ -567,6 +579,7 @@ int vmm_protect_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages, uint32_t
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     const int cur = (cr3 & VMM_ADDR_MASK) == (uint64_t)phys_pml4;
+    const int bulk = (pages > 64);
     int changed = 0;
 
     for (uint64_t i = 0; i < pages; i++) {
@@ -591,11 +604,14 @@ int vmm_protect_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages, uint32_t
         }
         if (new_pte != pte) {
             pt[PT_INDEX(a)] = new_pte;
-            if (cur) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
+            if (cur && !bulk) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
             changed++;
         }
     }
-    if (changed) smp_flush_space((uint64_t)phys_pml4);
+    if (changed) {
+        if (cur && bulk) __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        smp_flush_space((uint64_t)phys_pml4);
+    }
     return changed;
 }
 
@@ -607,6 +623,7 @@ uint64_t vmm_unmap_free_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages) 
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     const int cur = (cr3 & VMM_ADDR_MASK) == (uint64_t)phys_pml4;
+    const int bulk = (pages > 64);
     uint64_t freed = 0;
 
     for (uint64_t i = 0; i < pages; i++) {
@@ -624,13 +641,16 @@ uint64_t vmm_unmap_free_range(uint64_t* phys_pml4, uint64_t va, uint64_t pages) 
         uint64_t pte = pt[PT_INDEX(a)];
         if (!(pte & VMM_FLAG_PRESENT)) continue;
         pt[PT_INDEX(a)] = 0;
-        if (cur) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
+        if (cur && !bulk) __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
         if (!(pte & VMM_FLAG_SHARED)) {
             uint64_t phys = pte & VMM_ADDR_MASK;
             if (phys) pmm_free_page((void*)phys);
         }
         freed++;
     }
-    if (freed) smp_flush_space((uint64_t)phys_pml4);
+    if (freed) {
+        if (cur && bulk) __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        smp_flush_space((uint64_t)phys_pml4);
+    }
     return freed;
 }

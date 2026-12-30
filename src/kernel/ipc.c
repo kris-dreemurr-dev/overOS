@@ -228,7 +228,8 @@ int shm_create(task_t* me, uint64_t size) {
         void* phys = pmm_alloc_pages(pages);
         if (!phys) return -1;
         uint8_t* v = (uint8_t*)PHYS_TO_VIRT(phys);
-        for (uint64_t b = 0; b < (uint64_t)pages * 4096; b++) v[b] = 0;
+        uint64_t q = ((uint64_t)pages * 4096ULL) >> 3;
+        __asm__ volatile("rep stosq" : "+D"(v), "+c"(q) : "a"(0ULL) : "memory");
         shm_t* s = &g_shm[i];
         s->used = 1;
         s->owner_pid = (int)me->pid;
@@ -262,7 +263,7 @@ uint64_t shm_map(task_t* me, int id) {
     for (uint32_t p = 0; p < s->pages; p++) {
         if (!vmm_map_page((uint64_t*)me->cr3, va + (uint64_t)p * 4096, s->phys + (uint64_t)p * 4096,
                           VMM_FLAG_USER | VMM_FLAG_WRITABLE | VMM_FLAG_SHARED)) {
-            for (uint32_t q = 0; q < p; q++) vmm_unmap_page((uint64_t*)me->cr3, va + (uint64_t)q * 4096);
+            if (p > 0) vmm_unmap_range((uint64_t*)me->cr3, va, p);
             return 0;
         }
     }
@@ -276,7 +277,7 @@ int shm_unmap(task_t* me, int id) {
     for (int k = 0; k < SHM_MAPS; k++) {
         if (s->maps[k] != (int)me->pid) continue;
         uint64_t va = shm_vaddr(id);
-        for (uint32_t p = 0; p < s->pages; p++) vmm_unmap_page((uint64_t*)me->cr3, va + (uint64_t)p * 4096);
+        vmm_unmap_range((uint64_t*)me->cr3, va, s->pages);
         s->maps[k] = 0;
         shm_maybe_free(s);
         return 0;

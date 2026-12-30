@@ -1324,7 +1324,7 @@ void timer_isr_handler(void) {
     task_t* run = sched_get_current_task();
     if (run) run->cpu_ticks++;
 
-    outb(0x20, 0x20);
+    // EOI (out 0x20, 0x20) уже отправлен в interrupts.asm:timer_isr_asm
 
     // Watchdog: ловим мёртвый fs_lock/USB (>10с) или зависшую задачу Ring 0 (>12с)
     if (g_wd_armed && !g_wd_fired) {
@@ -1727,7 +1727,12 @@ void kernel_main(void) {
         ps2_hw_service();   // клавиатура: единый читатель, раскладывает по очередям TTY + ловит Ctrl+C
         update_mouse_state();
 
-        __asm__ volatile("sti; hlt");   // экономим ЦП до следующего 1000 Гц тика (PID 0 никогда не усыпляем!)
+        // Уходим в HLT ТОЛЬКО если нет других готовых задач — иначе не тратим 1 мс на каждом круге!
+        if (!sched_any_other_runnable()) {
+            __asm__ volatile("sti; hlt");
+        } else {
+            __asm__ volatile("sti");
+        }
 
         if ((timer_ticks - last_blink) >= 500) {
             cursor_visible = !cursor_visible;

@@ -354,6 +354,8 @@ void ap_main(int idx) {
     idt_load_this_cpu();
     extern void cpu_enable_avx_ap(void);
     cpu_enable_avx_ap();                  // XCR0: AVX программам и на этом ядре
+    extern void cpu_unleash_ap(void);
+    cpu_unleash_ap();                     // Максимальные частоты EIST/HWP на этом AP
     wrmsr(0x277, s_pat);                  // тот же PAT, что у основного (WC для экрана)
     extern void init_linux_syscall_msr_cpu(int cpu_idx, uint64_t rsp0);
     init_linux_syscall_msr_cpu(idx + 1, top); // x86_64 `syscall` для Linux-потоков на этом AP!

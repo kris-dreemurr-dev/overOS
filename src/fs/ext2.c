@@ -122,13 +122,23 @@ static uint8_t    s_bm_buf[4096]  __attribute__((aligned(64)));
 
 static void e2_zero(void* p, uint32_t n) {
     uint8_t* b = (uint8_t*)p;
-    for (uint32_t i = 0; i < n; i++) b[i] = 0;
+    uint64_t q = n >> 3;
+    if (q) {
+        __asm__ volatile("rep stosq" : "+D"(b), "+c"(q) : "a"(0ULL) : "memory");
+    }
+    uint32_t rem = n & 7U;
+    while (rem--) *b++ = 0;
 }
 
 static void e2_copy(void* d, const void* s, uint32_t n) {
     uint8_t* dst = (uint8_t*)d;
     const uint8_t* src = (const uint8_t*)s;
-    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+    uint64_t q = n >> 3;
+    if (q) {
+        __asm__ volatile("rep movsq" : "+D"(dst), "+S"(src), "+c"(q) :: "memory");
+    }
+    uint32_t rem = n & 7U;
+    while (rem--) *dst++ = *src++;
 }
 
 static uint32_t e2_strlen(const char* s) {

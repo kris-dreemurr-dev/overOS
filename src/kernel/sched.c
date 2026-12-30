@@ -187,6 +187,24 @@ void sched_start_process(task_t* t) {
     __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
 }
 
+int sched_any_other_runnable(void) {
+    if (!task_list_head || !current_task) return 0;
+    uint32_t now = *(volatile uint32_t*)&timer_ticks;
+    task_t* t = current_task->next;
+    while (t && t != current_task) {
+        if (t->rsp != 0) {
+            if (t->state == TASK_READY || t->state == TASK_RUNNING) return 1;
+            if (t->state == TASK_SLEEPING && t->wait_flags) {
+                if (((t->wait_flags & WAIT_IPC) && t->ipc_pending) ||
+                    ((t->wait_flags & WAIT_TIMER) && (int32_t)(now - t->wake_tick) >= 0))
+                    return 1;
+            }
+        }
+        t = t->next;
+    }
+    return 0;
+}
+
 void sched_yield(void) {
     if (smp_on_ap()) {
         __asm__ volatile("pause" ::: "memory");

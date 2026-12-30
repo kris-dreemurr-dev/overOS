@@ -12,6 +12,7 @@ static uint64_t pmm_used_blocks = 0;
 // росли паузы при открытии картинки или видео. С 16 ГБ ОЗУ битмап -- 4 млн
 // бит, и линейный поиск был бы просто неприемлем.
 static uint64_t pmm_hint = 1;
+static uint64_t pmm_dma_hint = 1;
 
 uint64_t g_ram_bytes = 0;
 
@@ -117,6 +118,7 @@ void pmm_free_page(void* p) {
         bitmap_clear(bit);
         pmm_used_blocks--;
         if (bit < pmm_hint) pmm_hint = bit;   // освободившееся отдадим первым
+        if (bit < pmm_dma_hint) pmm_dma_hint = bit;
     }
 }
 
@@ -125,26 +127,44 @@ void pmm_free_page(void* p) {
 // у нас 32-битные -- поэтому ищем строго ниже 4 ГБ.
 void* pmm_alloc_pages(size_t count) {
     if (count == 0) return NULL;
-    uint64_t found = 0;
-    uint64_t start_bit = 0;
 
     uint64_t limit = pmm_max_blocks;
     const uint64_t dma_limit = 0x100000000ULL / PAGE_SIZE;
     if (limit > dma_limit) limit = dma_limit;
 
-    for (uint64_t i = 1; i < limit; i++) {
-        if (!bitmap_test(i)) {
-            if (found == 0) start_bit = i;
-            found++;
-            if (found == count) {
-                for (uint64_t j = start_bit; j < start_bit + count; j++) {
-                    bitmap_set(j);
+    uint64_t start_from = pmm_dma_hint;
+    if (start_from < 1 || start_from >= limit) start_from = 1;
+
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t i = (pass == 0) ? start_from : 1;
+        uint64_t end = (pass == 0) ? limit : start_from;
+        uint64_t found = 0;
+        uint64_t start_bit = 0;
+
+        while (i < end) {
+            // Быстрый пропуск целиком занятых 64-страничных блоков (256 КБ за 1 проверку)
+            if (found == 0 && (i & 63ULL) == 0 && i + 64 <= end) {
+                uint64_t word = ((const uint64_t*)pmm_bitmap)[i >> 6];
+                if (word == 0xFFFFFFFFFFFFFFFFULL) {
+                    i += 64;
+                    continue;
                 }
-                pmm_used_blocks += count;
-                return (void*)(start_bit * PAGE_SIZE);
             }
-        } else {
-            found = 0;
+            if (!bitmap_test(i)) {
+                if (found == 0) start_bit = i;
+                found++;
+                if (found == count) {
+                    for (uint64_t j = start_bit; j < start_bit + count; j++) {
+                        bitmap_set(j);
+                    }
+                    pmm_used_blocks += count;
+                    pmm_dma_hint = start_bit + count;
+                    return (void*)(start_bit * PAGE_SIZE);
+                }
+            } else {
+                found = 0;
+            }
+            i++;
         }
     }
     return NULL;

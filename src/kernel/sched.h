@@ -103,6 +103,7 @@ void sched_task_fpu_capture(task_t* t);
 void sched_init(void);
 task_t* task_create_kernel(void (*entry)(void), const char* name);
 void sched_yield(void);
+int  sched_any_other_runnable(void);
 
 // Функция диспетчера задач
 void sched_dump_tasks(void);
