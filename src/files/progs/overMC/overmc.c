@@ -44,8 +44,7 @@ static void launch_game(void) {
     }
     ov_close(fd);
     write_cfg();
-    uint64_t ug = ((uint64_t)ov_getuid() << 32) | (uint64_t)ov_getgid();
-    int pid = ov_spawn("/programs/mc26.elf", "", ug);
+    int pid = ov_spawn("/programs/mc26.elf", "", (uint64_t)-1);
     if (pid > 0) {
         s_launched = 1;
         ov_strlcpy(s_status, "Запускаю Minecraft 26.3... Окно откроется через ~40-60 с.", sizeof s_status);
