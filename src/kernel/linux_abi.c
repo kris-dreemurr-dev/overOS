@@ -292,6 +292,7 @@ enum {
     LFD_DRM     = 11,
     LFD_SND_PCM = 12,
     LFD_SND_CTL = 13,
+    LFD_VFILE   = 14,
 };
 
 typedef struct {
@@ -326,6 +327,9 @@ typedef struct {
     int          snd_ch;     // LFD_SND_PCM (каналы, по умолчанию 2)
     int          snd_bits;   // LFD_SND_PCM (бит, по умолчанию 16)
     int          snd_open;   // LFD_SND_PCM (1 = hda_pcm_open вызван)
+    const char*  vdata;      // LFD_VFILE (виртуальные системные файлы /sys/dmi, /etc/os-release)
+    uint32_t     vlen;
+    uint32_t     vpos;
     int          nonblock;
     int          ep_count;
     epoll_item_t ep_items[EPOLL_MAX_ITEMS];
@@ -885,6 +889,15 @@ static int64_t lsys_read(task_t* me, int fd, void* buf, uint64_t count) {
             *(uint64_t*)buf = exp;
             return 8;
         }
+        if (s->kind == LFD_VFILE && s->vdata) {
+            if (s->vpos >= s->vlen) return 0;
+            uint32_t avail = s->vlen - s->vpos;
+            uint64_t n = count < avail ? count : avail;
+            uint8_t* dst = (uint8_t*)buf;
+            for (uint64_t i = 0; i < n; i++) dst[i] = (uint8_t)s->vdata[s->vpos + i];
+            s->vpos += (uint32_t)n;
+            return (int64_t)n;
+        }
         return -L_EINVAL;
     }
     int64_t r = vfs_sys_read(fd, buf, count);
@@ -980,7 +993,40 @@ static int abi_prefix(const char* s, const char* p) {
     return 1;
 }
 
+static const char* lsys_vfile_lookup(const char* path) {
+    if (!path) return NULL;
+    if (str_eq(path, "/sys/devices/virtual/dmi/id/product_name") ||
+        str_eq(path, "/sys/class/dmi/id/product_name") ||
+        str_eq(path, "/sys/devices/virtual/dmi/id/board_name") ||
+        str_eq(path, "/sys/class/dmi/id/board_name") ||
+        str_eq(path, "/etc/hostname")) {
+        return "overOS\n";
+    }
+    if (str_eq(path, "/etc/machine-info")) {
+        return "PRETTY_HOSTNAME=\"overOS\"\n";
+    }
+    if (str_eq(path, "/etc/os-release") || str_eq(path, "/usr/lib/os-release")) {
+        return "PRETTY_NAME=\"overOS 2.0\"\nNAME=\"overOS\"\nID=overos\nVERSION=\"2.0\"\n";
+    }
+    if (str_eq(path, "/etc/hosts")) {
+        return "127.0.0.1 localhost overos overOS\n";
+    }
+    return NULL;
+}
+
 static int64_t lsys_open_path(task_t* me, const char* path, uint32_t flags) {
+    // Виртуальные идентификационные файлы ОС (Telegram Desktop -> "overOS", QSysInfo, JVM hosts)
+    if (me) {
+        const char* vd = lsys_vfile_lookup(path);
+        if (vd) {
+            linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_VFILE);
+            if (!s) return -L_EMFILE;
+            s->vdata = vd;
+            s->vlen  = (uint32_t)cstr_len(vd);
+            s->vpos  = 0;
+            return s->fd;
+        }
+    }
     // Qt6 / Wayland клиенты создают SHM-буферы окна через open("/run/user/0/...", O_CREAT) + fallocate/ftruncate + mmap!
     if (me && (flags & 0x40) && abi_prefix(path, "/run/user/")) {
         linux_fd_t* s = lfd_alloc(task_tgid(me), LFD_MEMFD);
@@ -1587,6 +1633,13 @@ static int64_t lsys_fstat(task_t* me, int fd, void* out) {
         fill_linux_stat(out, (uint64_t)(fd + 1), 0020666, 0);
         return 0;
     }
+    if (fd >= LINUX_FD_BASE) {
+        linux_fd_t* s = lfd_find(task_tgid(me), fd);
+        if (s && s->kind == LFD_VFILE) {
+            fill_linux_stat(out, (uint64_t)fd, 0100444, s->vlen);
+            return 0;
+        }
+    }
     file_descriptor_t** fdt = sched_fd_table(me);
     if (fd >= 0 && fd < MAX_FD && fdt && fdt[fd] && fdt[fd]->node) {
         vfs_node_t* n = fdt[fd]->node;
@@ -1829,6 +1882,13 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if ((str_eq(path, "/dev/dri/renderD128") || str_eq(path, "/dev/dri/card0")) && igpu_available()) {
                 fill_linux_stat((void*)a2, hash_path_ino(path), 0020666, 0);
                 return 0;
+            }
+            {
+                const char* vd = lsys_vfile_lookup(path);
+                if (vd) {
+                    fill_linux_stat((void*)a2, hash_path_ino(path), 0100444, cstr_len(vd));
+                    return 0;
+                }
             }
             fs_lock();
             int is_d = fs_dir_exists(path);
@@ -2438,7 +2498,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             linux_utsname_t* u = (linux_utsname_t*)a1;
             bzero_local(u, sizeof(*u));
             copy_cstr(u->sysname,    "Linux",                     65);
-            copy_cstr(u->nodename,   "overos",                    65);
+            copy_cstr(u->nodename,   "overOS",                    65);
             copy_cstr(u->release,    "6.12.0-overOS",             65);
             copy_cstr(u->version,    "#1 overOS Linux-ABI x86_64",65);
             copy_cstr(u->machine,    "x86_64",                    65);
@@ -2701,6 +2761,13 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if ((a4 & 0x1000) && path[0] == '\0') { // AT_EMPTY_PATH -> fstat(dirfd)
                 return lsys_fstat(me, (int)a1, (void*)a3);
             }
+            {
+                const char* vd = lsys_vfile_lookup(path);
+                if (vd) {
+                    fill_linux_stat((void*)a3, hash_path_ino(path), 0100444, cstr_len(vd));
+                    return 0;
+                }
+            }
             fs_lock();
             int is_d = fs_dir_exists(path);
             int ex = is_d || fs_file_exists(path);
@@ -2713,6 +2780,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
 
         case 269: { // faccessat(dirfd, path, mode)
             if (!vmm_user_str_ok(a2, 256)) return -L_EFAULT;
+            if (lsys_vfile_lookup((const char*)a2)) return 0;
             fs_lock();
             int ex = fs_dir_exists((const char*)a2) || fs_file_exists((const char*)a2);
             fs_unlock();
