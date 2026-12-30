@@ -624,7 +624,7 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	    fi; \
 	    if [ -f "$(OVMC_PRG)" ]; then \
 	        mcopy -i $@ $(OVMC_PRG) ::desprogs/overmc.prg; \
-	    fi; \; \
+	    fi; \
 	    if [ -f "$(OVTERM_PRG)" ]; then \
 	        mcopy -i $@ $(OVTERM_PRG) ::desprogs/ovterm.prg; \
 	    fi; \
