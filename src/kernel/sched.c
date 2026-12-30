@@ -581,7 +581,7 @@ file_descriptor_t** sched_fd_table(task_t* t) {
 
 task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
                            uint64_t tls, uint64_t parent_tidptr, uint64_t child_tidptr, uint64_t flags) {
-    task_t* parent = current_task;
+    task_t* parent = sched_get_current_task();
     if (!parent || !regs_frame || !child_stack) return NULL;
 
     void* t_phys = pmm_alloc_page();
@@ -622,10 +622,9 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
     if ((flags & 0x01000000ULL) && child_tidptr && vmm_user_range_ok(child_tidptr, 4))
         *(uint32_t*)child_tidptr = (uint32_t)t->pid;
 
-    // Stage 2 SMP: инфраструктура AP-потоков (swapgs/LSTAR/ap_idle) готова, но
-    // Qt6/GLib (Telegram) активно дергают общие VFS/pipe/epoll/IPC из ранних потоков
-    // до wl_bridge_open; пока не введены per-table спинлоки, крутим CLONE_THREAD на BSP.
-    int ap_idx = -1;
+    // Stage 2 SMP: распределяем Linux CLONE_THREAD по свободным AP-ядрам!
+    // Пользовательский код (Telegram, OpenJDK 27, Mesa llvmpipe) работает параллельно на всех ядрах!
+    int ap_idx = smp_start_linux_thread(t, t->cr3, t->fs_base, regs_frame, child_stack, (int)t->pid);
     if (ap_idx >= 0) {
         t->state = TASK_SLEEPING; // BSP-планировщик не трогает поток, пока он бежит на AP
         t->wait_flags = 0;

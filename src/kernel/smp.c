@@ -269,8 +269,12 @@ void smp_ap_exception(uint64_t* frame) {
     smp_cpu_t* c = this_cpu();
     if (c->is_linux_thread && (frame[18] & 3) == 3) {
         extern int linux_signal_deliver_exception(uint64_t* exc_frame, int exc_no, uint64_t cr2);
+        extern int linux_demand_page_fault(uint64_t cr2, uint64_t err_code);
         uint64_t cr2 = 0;
-        if ((int)frame[15] == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        if ((int)frame[15] == 14) {
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+            if (linux_demand_page_fault(cr2, frame[16])) return;
+        }
         if (linux_signal_deliver_exception(frame, (int)frame[15], cr2)) return;
     }
     c->fault_vec = (int)frame[15];

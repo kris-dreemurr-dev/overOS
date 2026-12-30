@@ -803,14 +803,26 @@ int64_t wl_bridge_write(task_t* me, int handle, const uint8_t* data, uint64_t le
     return (int64_t)take;
 }
 
+static void wl_check_frame_cb(wl_conn_t* c) {
+    if (c->frame_cb_id && (uint32_t)(timer_ticks - c->frame_cb_tick) >= 16U) {
+        uint32_t cb = c->frame_cb_id;
+        c->frame_cb_id = 0;
+        emit_callback_done(c, cb, timer_ticks);
+    }
+}
+
 int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, int nonblock) {
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return -9;
     wl_conn_t* c = &s_conns[handle];
 
+    wl_check_frame_cb(c);
     if (c->out_len == 0) {
-        pump_desktop_ipc(me, c, nonblock ? 0 : 100);
+        uint32_t w = nonblock ? 0 : (c->frame_cb_id ? 16 : 50);
+        pump_desktop_ipc(me, c, w);
+        wl_check_frame_cb(c);
         while (c->out_len == 0 && !nonblock) {
-            pump_desktop_ipc(me, c, 100);
+            pump_desktop_ipc(me, c, c->frame_cb_id ? 16 : 50);
+            wl_check_frame_cb(c);
         }
     }
     if (c->out_len == 0) return 0;

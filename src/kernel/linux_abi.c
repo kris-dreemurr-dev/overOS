@@ -1314,8 +1314,10 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
     uint8_t fpu_save[512] __attribute__((aligned(16)));
     __asm__ volatile("fxsave %0" : "=m"(fpu_save));
 
-    // Разрешаем прерывания на время чтения с USB, чтобы курсор и таймер не замирали!
-    __asm__ volatile("sti");
+    // Разрешаем прерывания на BSP на время чтения с USB, чтобы курсор и таймер не замирали!
+    // На AP-ядре остаёмся с IF=0 (AP не обслуживает PIT/USB IRQ).
+    int on_ap = smp_on_ap();
+    if (!on_ap) __asm__ volatile("sti");
     fs_lock();
     uint64_t c_len = c_end - c_start;
     uint64_t f_start = v_foff + (c_start - v_start);
@@ -1347,7 +1349,8 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
         }
     }
     fs_unlock();
-    __asm__ volatile("cli");
+    if (ok) smp_flush_space(me->cr3);
+    if (!on_ap) __asm__ volatile("cli");
     __asm__ volatile("fxrstor %0" :: "m"(fpu_save));
     return ok;
 }
@@ -1659,6 +1662,30 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
                 return w;
             }
         }
+        if (nr == 228 && vmm_user_range_ok(r->rsi, sizeof(linux_timespec_t))) { // clock_gettime на AP (lock-free!)
+            linux_timespec_t* ts = (linux_timespec_t*)r->rsi;
+            uint32_t t = *(volatile uint32_t*)&timer_ticks;
+            if (r->rdi == 0 || r->rdi == 5) {
+                ts->tv_sec  = rtc_unix_time();
+                ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+            } else {
+                ts->tv_sec  = (int64_t)(t / 1000U);
+                ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+            }
+            return 0;
+        }
+        if (nr == 230 && vmm_user_range_ok(r->rdx, sizeof(linux_timespec_t))) { // clock_nanosleep на AP
+            const linux_timespec_t* ts = (const linux_timespec_t*)r->rdx;
+            uint64_t ms = (uint64_t)(ts->tv_sec > 0 ? ts->tv_sec : 0) * 1000ULL +
+                          (uint64_t)(ts->tv_nsec > 0 ? ts->tv_nsec : 0) / 1000000ULL;
+            if (r->rsi & 1) {
+                int64_t now_s = (r->rdi == 0 || r->rdi == 5) ? rtc_unix_time() : (int64_t)(*(volatile uint32_t*)&timer_ticks / 1000U);
+                int64_t diff = ts->tv_sec - now_s;
+                ms = diff > 0 ? (uint64_t)diff * 1000ULL : 1;
+            }
+            if (ms > 0) smp_ap_sleep_ms((uint32_t)(ms > 10000 ? 10000 : ms));
+            return 0;
+        }
         if (nr == 35 && vmm_user_range_ok(r->rdi, sizeof(linux_timespec_t))) { // nanosleep на AP
             const linux_timespec_t* ts = (const linux_timespec_t*)r->rdi;
             uint64_t ms = (uint64_t)(ts->tv_sec > 0 ? ts->tv_sec : 0) * 1000ULL +
@@ -1668,10 +1695,10 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
     }
 
-    // Пока Linux CLONE_THREAD выполняются на BSP (ap_idx = -1), BKL не нужен —
-    // иначе блокирующий recvmsg/read на BSP, держащий спинлок при sched_yield(),
-    // приводит к самоблокировке между двумя потоками на одном ядре!
-    int need_bkl = 0;
+    // Сериализуем общие сисколлы с AP-ядер через BKL (кроме блокирующих poll/epoll/read,
+    // чтобы не держать спинлок во время сна).
+    int is_blocking = (nr == 0 || nr == 7 || nr == 45 || nr == 47 || nr == 202 || nr == 232 || nr == 271 || nr == 281);
+    int need_bkl = (on_ap && !is_blocking);
     if (need_bkl) linux_bkl_lock();
     int64_t ret = linux_syscall_dispatch_inner(r);
     if (need_bkl) linux_bkl_unlock();
