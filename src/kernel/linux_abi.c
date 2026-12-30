@@ -2952,10 +2952,24 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (!s || s->kind != LFD_TIMERFD) return -L_EBADF;
             if (a3 && vmm_user_range_ok(a3, 32)) {
                 const int64_t* nv = (const int64_t*)a3;
-                uint64_t int_ms = (uint64_t)nv[0] * 1000ULL + (uint64_t)nv[1] / 1000000ULL;
-                uint64_t val_ms = (uint64_t)nv[2] * 1000ULL + (uint64_t)nv[3] / 1000000ULL;
-                s->timer_int = (uint32_t)int_ms;
-                s->timer_exp = val_ms ? (timer_ticks + (uint32_t)val_ms) : 0;
+                int64_t int_ms = nv[0] * 1000LL + nv[1] / 1000000LL;
+                int64_t val_ms = nv[2] * 1000LL + nv[3] / 1000000LL;
+                if (int_ms == 0 && nv[1] > 0) int_ms = 1;
+                if (val_ms == 0 && nv[3] > 0) val_ms = 1;
+                s->timer_int = int_ms > 0 ? (uint32_t)int_ms : 0;
+                if (nv[2] == 0 && nv[3] == 0) {
+                    s->timer_exp = 0; // disarmed
+                } else if (a2 & 1) { // TFD_TIMER_ABSTIME (CLOCK_MONOTONIC)
+                    int64_t now_ms = (int64_t)timer_ticks;
+                    int64_t diff = val_ms - now_ms;
+                    if (diff < 1) diff = 1;
+                    if (diff > 600000LL) diff = 600000LL;
+                    s->timer_exp = timer_ticks + (uint32_t)diff;
+                } else {
+                    if (val_ms < 1) val_ms = 1;
+                    if (val_ms > 600000LL) val_ms = 600000LL;
+                    s->timer_exp = timer_ticks + (uint32_t)val_ms;
+                }
             }
             return 0;
         }

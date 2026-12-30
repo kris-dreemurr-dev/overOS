@@ -76,6 +76,7 @@ typedef struct {
     uint32_t toplevel_id;
     uint32_t pending_buf_id;
     uint32_t frame_cb_id;
+    uint32_t frame_cb_tick;
     uint32_t serial;
     int      configured;
     int      win_creating;
@@ -344,12 +345,12 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
         ipc_send(me, c->desktop_pid, &cm, sizeof(cm));
     }
 
-    // Сигналим клиенту wl_buffer.release (op 0) и wl_surface.frame callback (если запрошен)
+    // Сигналим клиенту wl_buffer.release (op 0).
+    // wl_surface.frame callback НЕ завершаем мгновенно — ждём WP_FRAME_DONE от Desktop
+    // или >=16 мс (60 FPS pacing), иначе Qt6 крутит анимации на 500+ FPS и съедает 100% CPU!
     emit_event_hdr(c, b->id, 0, 8);
     if (c->frame_cb_id) {
-        uint32_t cb = c->frame_cb_id;
-        c->frame_cb_id = 0;
-        emit_callback_done(c, cb, timer_ticks);
+        c->frame_cb_tick = timer_ticks;
     }
 }
 
@@ -568,7 +569,8 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
         if (op == 1 && pay_len >= 12) { // attach(buf, x, y)
             c->pending_buf_id = w[0];
         } else if (op == 3 && pay_len >= 4) { // frame(cb)
-            c->frame_cb_id = w[0];
+            c->frame_cb_id   = w[0];
+            c->frame_cb_tick = timer_ticks;
         } else if (op == 6) { // commit()
             handle_commit(me, c);
         }
@@ -597,9 +599,11 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
             emit_event_hdr(c, c->xdg_surf_id, 0, 12); // xdg_surface.configure(serial)
             out_push_u32(c, ++c->serial);
         } else if (type == WP_FRAME_DONE && c->frame_cb_id) {
-            uint32_t cb = c->frame_cb_id;
-            c->frame_cb_id = 0;
-            emit_callback_done(c, cb, now);
+            if ((uint32_t)(now - c->frame_cb_tick) >= 12U) {
+                uint32_t cb = c->frame_cb_id;
+                c->frame_cb_id = 0;
+                emit_callback_done(c, cb, now);
+            }
         } else if (type == WP_EV_MOUSE && m.len >= sizeof(wp_mouse_t) && c->pointer_id && c->surface_id) {
             const wp_mouse_t* ev = (const wp_mouse_t*)m.data;
             uint32_t fx = (uint32_t)(ev->x << 8);
@@ -823,8 +827,18 @@ int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, i
 int wl_bridge_poll(task_t* me, int handle, int timeout_ms) {
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return 0;
     wl_conn_t* c = &s_conns[handle];
+    if (c->frame_cb_id && (uint32_t)(timer_ticks - c->frame_cb_tick) >= 16U) {
+        uint32_t cb = c->frame_cb_id;
+        c->frame_cb_id = 0;
+        emit_callback_done(c, cb, timer_ticks);
+    }
     if (c->out_len > 0) return 1;
     uint32_t w = (timeout_ms < 0) ? 100 : (uint32_t)timeout_ms;
     pump_desktop_ipc(me, c, w);
+    if (c->frame_cb_id && (uint32_t)(timer_ticks - c->frame_cb_tick) >= 16U) {
+        uint32_t cb = c->frame_cb_id;
+        c->frame_cb_id = 0;
+        emit_callback_done(c, cb, timer_ticks);
+    }
     return c->out_len > 0 ? 1 : 0;
 }
