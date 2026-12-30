@@ -57,19 +57,23 @@ static int64_t rtc_unix_time_hw(void) {
     return days * 86400LL + (int64_t)hr * 3600LL + (int64_t)min * 60LL + (int64_t)sec;
 }
 
-// Кэшированные часы realtime: сверяем с CMOS раз в 60 с вместо 7 inb/outb на каждый clock_gettime()!
+// Строго монотонные кэшированные часы realtime в миллисекундах (без скачков на границе секунды!).
 static int64_t  s_rtc_base_unix = 0;
 static uint32_t s_rtc_base_tick = 0;
 static int      s_rtc_inited    = 0;
 
-static int64_t rtc_unix_time(void) {
-    uint32_t now = timer_ticks;
-    if (!s_rtc_inited || (uint32_t)(now - s_rtc_base_tick) >= 60000U) {
+static int64_t rtc_unix_ms(void) {
+    uint32_t now = *(volatile uint32_t*)&timer_ticks;
+    if (!s_rtc_inited) {
         s_rtc_base_unix = rtc_unix_time_hw();
         s_rtc_base_tick = now;
         s_rtc_inited    = 1;
     }
-    return s_rtc_base_unix + (int64_t)((uint32_t)(now - s_rtc_base_tick) / 1000U);
+    return s_rtc_base_unix * 1000LL + (int64_t)(uint32_t)(now - s_rtc_base_tick);
+}
+
+static int64_t rtc_unix_time(void) {
+    return rtc_unix_ms() / 1000LL;
 }
 
 static inline int task_tgid(task_t* t) {
@@ -1596,10 +1600,8 @@ static int futex_calc_timeout_ms(uint64_t op_flags, uint64_t ts_uaddr) {
     int64_t val_ms = ts->tv_sec * 1000LL + ts->tv_nsec / 1000000LL;
     int op = (int)(op_flags & 0x7F);
     if (op == 9) { // FUTEX_WAIT_BITSET: абсолютное время (CLOCK_REALTIME при 0x100, иначе CLOCK_MONOTONIC)
-        uint32_t t = timer_ticks;
-        int64_t now_ms = (op_flags & 0x100ULL)
-            ? ((int64_t)rtc_unix_time() * 1000LL + (int64_t)(t % 1000U))
-            : (int64_t)t;
+        uint32_t t = *(volatile uint32_t*)&timer_ticks;
+        int64_t now_ms = (op_flags & 0x100ULL) ? rtc_unix_ms() : (int64_t)t;
         int64_t diff = val_ms - now_ms;
         if (diff <= 0) return 0;
         if (diff > 600000LL) return 600000;
@@ -1664,11 +1666,12 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
         if (nr == 228 && vmm_user_range_ok(r->rsi, sizeof(linux_timespec_t))) { // clock_gettime на AP (lock-free!)
             linux_timespec_t* ts = (linux_timespec_t*)r->rsi;
-            uint32_t t = *(volatile uint32_t*)&timer_ticks;
             if (r->rdi == 0 || r->rdi == 5) {
-                ts->tv_sec  = rtc_unix_time();
-                ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+                int64_t ms = rtc_unix_ms();
+                ts->tv_sec  = ms / 1000LL;
+                ts->tv_nsec = (ms % 1000LL) * 1000000LL;
             } else {
+                uint32_t t = *(volatile uint32_t*)&timer_ticks;
                 ts->tv_sec  = (int64_t)(t / 1000U);
                 ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
             }
@@ -2658,11 +2661,12 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 228: { // clock_gettime(clk_id, tp)
             if (!vmm_user_range_ok(a2, sizeof(linux_timespec_t))) return -L_EFAULT;
             linux_timespec_t* ts = (linux_timespec_t*)a2;
-            uint32_t t = timer_ticks;
             if (a1 == 0 || a1 == 5) { // CLOCK_REALTIME / CLOCK_REALTIME_COARSE
-                ts->tv_sec  = rtc_unix_time();
-                ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
+                int64_t ms = rtc_unix_ms();
+                ts->tv_sec  = ms / 1000LL;
+                ts->tv_nsec = (ms % 1000LL) * 1000000LL;
             } else {                  // CLOCK_MONOTONIC / прочие
+                uint32_t t = *(volatile uint32_t*)&timer_ticks;
                 ts->tv_sec  = (int64_t)(t / 1000U);
                 ts->tv_nsec = (int64_t)((t % 1000U) * 1000000U);
             }
