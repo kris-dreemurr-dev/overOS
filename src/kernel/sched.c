@@ -1082,11 +1082,44 @@ void sched_wake_ipc(uint64_t pid) {
     if (c) do {
         if (c->pid == pid) {
             c->ipc_pending = 1;
-            if (c->state == TASK_SLEEPING && (c->wait_flags & WAIT_IPC)) c->state = TASK_READY;
-            break;
+            if (c->state == TASK_SLEEPING && (c->wait_flags & (WAIT_IPC | WAIT_POLL))) c->state = TASK_READY;
+        } else if (c->tgid == pid) {
+            if (c->state == TASK_SLEEPING && (c->wait_flags & WAIT_POLL)) c->state = TASK_READY;
         }
         c = c->next;
     } while (c != task_list_head);
+    __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+}
+
+void sched_wake_poll(uint64_t tgid) {
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    task_t* c = task_list_head;
+    if (c) do {
+        if ((c->pid == tgid || c->tgid == tgid) &&
+            c->state == TASK_SLEEPING && (c->wait_flags & WAIT_POLL)) {
+            c->state = TASK_READY;
+        }
+        c = c->next;
+    } while (c != task_list_head);
+    __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+}
+
+void sched_sleep_poll_ms(uint32_t ms) {
+    if (smp_on_ap()) {
+        if (ms) smp_ap_sleep_ms(ms);
+        return;
+    }
+    if (!current_task || ms == 0) return;
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    uint32_t until = *(volatile uint32_t*)&timer_ticks + ms;
+    current_task->wake_tick  = until;
+    current_task->wait_flags = WAIT_TIMER | WAIT_POLL;
+    current_task->state      = TASK_SLEEPING;
+    sched_yield();
+    current_task->wait_flags = 0;
+    if (current_task->state == TASK_SLEEPING) current_task->state = TASK_RUNNING;
     __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
 }
 

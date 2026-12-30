@@ -896,18 +896,24 @@ int ext2_read_at(int vol, const char* abs_path, uint32_t offset, void* out_buf, 
         }
         if (boff == 0 && (to_read - done) >= v->block_size) {
             uint32_t rem_blks = (to_read - done) / v->block_size;
-            uint32_t lim = rem_blks > max_run ? max_run : rem_blks;
-            uint32_t run = 1;
-            while (run < lim) {
-                uint32_t nb = e2_get_file_blk_cached(v, &ino, fblk + run, &c_dind, &c_ind);
-                if (nb != pblk + run) break;
-                run++;
+            // Мелкие чтения (<= 64 КБ: страницы SQLite, конфиги, ресурсы) идут через 4 МБ кэш блоков!
+            if (rem_blks <= 16 && v->block_size <= 4096) {
+                if (!e2_read_blk(v, pblk, dst + done)) return -1;
+                done += v->block_size;
+            } else {
+                uint32_t lim = rem_blks > max_run ? max_run : rem_blks;
+                uint32_t run = 1;
+                while (run < lim) {
+                    uint32_t nb = e2_get_file_blk_cached(v, &ino, fblk + run, &c_dind, &c_ind);
+                    if (nb != pblk + run) break;
+                    run++;
+                }
+                uint32_t lba = v->part_lba + pblk * v->sec_per_blk;
+                if (!blk_read(v->disk, lba, run * v->sec_per_blk, s_rd_run)) return -1;
+                uint32_t bytes = run * v->block_size;
+                e2_copy(dst + done, s_rd_run, bytes);
+                done += bytes;
             }
-            uint32_t lba = v->part_lba + pblk * v->sec_per_blk;
-            if (!blk_read(v->disk, lba, run * v->sec_per_blk, s_rd_run)) return -1;
-            uint32_t bytes = run * v->block_size;
-            e2_copy(dst + done, s_rd_run, bytes);
-            done += bytes;
         } else {
             uint32_t chunk = v->block_size - boff;
             if (chunk > to_read - done) chunk = to_read - done;
@@ -1051,6 +1057,10 @@ int ext2_write_at(int vol, const char* abs_path, uint32_t offset, const void* da
     uint32_t done = 0;
     int allocated = 0;
     static uint8_t s_wa_blk[4096] __attribute__((aligned(64)));
+    static uint8_t s_wa_run[262144] __attribute__((aligned(64)));
+    uint32_t max_run = (v->block_size > 0) ? (sizeof(s_wa_run) / v->block_size) : 1;
+    if (max_run < 1) max_run = 1;
+    uint32_t c_dind = 0, c_ind = 0;
 
     while (done < len) {
         fs_lock_touch();
@@ -1060,8 +1070,30 @@ int ext2_write_at(int vol, const char* abs_path, uint32_t offset, const void* da
         uint32_t chunk = v->block_size - boff;
         if (chunk > len - done) chunk = len - done;
 
-        uint32_t pblk = e2_get_file_blk(v, &ino, fblk);
+        uint32_t pblk = e2_get_file_blk_cached(v, &ino, fblk, &c_dind, &c_ind);
         if (pblk == 0) {
+            if (boff == 0 && (len - done) >= v->block_size) {
+                // Пакетное выделение и запись до 256 КБ одним USB-трансфером!
+                uint32_t rem_blks = (len - done) / v->block_size;
+                uint32_t want = rem_blks > max_run ? max_run : rem_blks;
+                // Не перезаписываем уже существующие блоки дальше по файлу
+                uint32_t lim = 1;
+                while (lim < want && e2_get_file_blk_cached(v, &ino, fblk + lim, &c_dind, &c_ind) == 0) lim++;
+                uint32_t got = 0;
+                uint32_t first_pblk = e2_alloc_run(v, lim, &got);
+                if (!first_pblk || !got) break;
+                uint32_t bytes = got * v->block_size;
+                e2_copy(s_wa_run, src + done, bytes);
+                uint32_t lba = v->part_lba + first_pblk * v->sec_per_blk;
+                if (!blk_write(v->disk, lba, got * v->sec_per_blk, s_wa_run)) break;
+                e2_cache_inval_range(v, first_pblk, got);
+                if (!e2_set_file_blks_run(v, &ino, fblk, first_pblk, got)) break;
+                ino.i_blocks += got * v->sec_per_blk;
+                allocated = 1;
+                c_dind = 0; c_ind = 0;
+                done += bytes;
+                continue;
+            }
             uint32_t got = 0;
             pblk = e2_alloc_run(v, 1, &got);
             if (!pblk || !got) break;
@@ -1071,7 +1103,27 @@ int ext2_write_at(int vol, const char* abs_path, uint32_t offset, const void* da
             if (!e2_set_file_blks_run(v, &ino, fblk, pblk, 1)) break;
             ino.i_blocks += v->sec_per_blk;
             allocated = 1;
+            c_dind = 0; c_ind = 0;
         } else if (boff == 0 && chunk == v->block_size) {
+            uint32_t rem_blks = (len - done) / v->block_size;
+            if (rem_blks > 1) {
+                uint32_t lim = rem_blks > max_run ? max_run : rem_blks;
+                uint32_t run = 1;
+                while (run < lim) {
+                    uint32_t nb = e2_get_file_blk_cached(v, &ino, fblk + run, &c_dind, &c_ind);
+                    if (nb != pblk + run) break;
+                    run++;
+                }
+                if (run > 1) {
+                    uint32_t bytes = run * v->block_size;
+                    e2_copy(s_wa_run, src + done, bytes);
+                    uint32_t lba = v->part_lba + pblk * v->sec_per_blk;
+                    if (!blk_write(v->disk, lba, run * v->sec_per_blk, s_wa_run)) break;
+                    e2_cache_inval_range(v, pblk, run);
+                    done += bytes;
+                    continue;
+                }
+            }
             if (!e2_write_blk(v, pblk, src + done)) break;
         } else {
             if (!e2_read_blk(v, pblk, s_wa_blk)) break;

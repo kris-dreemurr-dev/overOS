@@ -93,6 +93,7 @@ typedef char task_size_check[sizeof(task_t) <= 4096 ? 1 : -1];
 
 #define WAIT_TIMER 0x01
 #define WAIT_IPC   0x02
+#define WAIT_POLL  0x04
 
 // Ядерный стек самостоятельного процесса (sched_spawn_process, sys_fork)
 #define PROC_KSTACK_SIZE (64 * 1024)
@@ -104,6 +105,8 @@ void sched_init(void);
 task_t* task_create_kernel(void (*entry)(void), const char* name);
 void sched_yield(void);
 int  sched_any_other_runnable(void);
+void sched_wake_poll(uint64_t tgid);
+void sched_sleep_poll_ms(uint32_t ms);
 
 // Функция диспетчера задач
 void sched_dump_tasks(void);

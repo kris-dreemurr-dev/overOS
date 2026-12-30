@@ -511,17 +511,29 @@ int window_blit_committed(int* y0, int* y1) {
             if (w->flags & WP_FLAG_BORDERLESS) {
                 // Быстрый композитинг непрозрачной внутренней части CSD-окна без перерисовки обоев 1600x900
                 int pad = (w->w > 32 && w->h > 32) ? 10 : 0;
-                for (int row = pad; row < w->h - pad; row++) {
-                    int py = cy + row;
-                    if (py < 0 || py >= (int)g_screen_h) continue;
-                    const uint32_t* srow = &(w->surf + w->surf_off)[(uint32_t)row * (uint32_t)w->w];
-                    uint32_t* drow = &g_backbuffer[py * g_screen_w];
-                    int x0 = cx + pad, x1 = cx + w->w - pad;
-                    if (x0 < 0) x0 = 0;
-                    if (x1 > (int)g_screen_w) x1 = (int)g_screen_w;
-                    for (int px = x0; px < x1; px++) {
-                        uint32_t s = srow[px - cx];
-                        if ((s >> 24) == 255) drow[px] = s;
+                int x0 = cx + pad, x1 = cx + w->w - pad;
+                if (x0 < 0) x0 = 0;
+                if (x1 > (int)g_screen_w) x1 = (int)g_screen_w;
+                int span = x1 - x0;
+                if (span > 0) {
+                    int sox = x0 - cx;
+                    for (int row = pad; row < w->h - pad; row++) {
+                        int py = cy + row;
+                        if (py < 0 || py >= (int)g_screen_h) continue;
+                        const uint32_t* srow = &(w->surf + w->surf_off)[(uint32_t)row * (uint32_t)w->w] + sox;
+                        uint32_t* drow = &g_backbuffer[py * g_screen_w + x0];
+                        // Fast path: если края и середина строки непрозрачны (alpha == 255), копируем всю строку через rep movsq!
+                        if ((srow[0] >> 24) == 255 && (srow[span - 1] >> 24) == 255 && (srow[span >> 1] >> 24) == 255) {
+                            uint64_t q = (uint64_t)span >> 1;
+                            void* d = drow; const void* s = srow;
+                            if (q) __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(q) :: "memory");
+                            if (span & 1) drow[span - 1] = srow[span - 1];
+                        } else {
+                            for (int px = 0; px < span; px++) {
+                                uint32_t s = srow[px];
+                                if ((s >> 24) == 255) drow[px] = s;
+                            }
+                        }
                     }
                 }
             } else {

@@ -438,10 +438,21 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t
             static uint32_t s_rtc_tick;
             static user_rtc_time_t s_rtc;
             static int s_rtc_ok;
-            if (s_rtc_ok && timer_ticks - s_rtc_tick < 100) {
-                user_rtc_time_t* ut = (user_rtc_time_t*)arg1;
-                *ut = s_rtc;
-                return 1;
+            // Читаем порты CMOS (0x70/0x71 + UIP) максимум раз в 10 секунд; между
+            // замерами сдвигаем секунды по timer_ticks — 0 порт-I/O в цикле Desktop!
+            if (s_rtc_ok && (uint32_t)(timer_ticks - s_rtc_tick) < 10000U) {
+                user_rtc_time_t tmp = s_rtc;
+                uint32_t add_s = (uint32_t)(timer_ticks - s_rtc_tick) / 1000U;
+                uint32_t total_s = (uint32_t)tmp.sec + add_s;
+                tmp.sec = (uint8_t)(total_s % 60U);
+                uint32_t total_m = (uint32_t)tmp.min + (total_s / 60U);
+                tmp.min = (uint8_t)(total_m % 60U);
+                uint32_t total_h = (uint32_t)tmp.hour + (total_m / 60U);
+                if (total_h < 24U) {
+                    tmp.hour = (uint8_t)total_h;
+                    *(user_rtc_time_t*)arg1 = tmp;
+                    return 1;
+                }
             }
 
             // Ждём готовности RTC (в Ring 0 inb/outb полностью легальны)

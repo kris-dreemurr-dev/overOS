@@ -927,11 +927,13 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
                 p->wpos = (p->wpos + 1) % PIPE_BUF_SIZE;
             }
             p->count += (uint32_t)n;
+            sched_wake_poll((uint64_t)task_tgid(me));
             return (int64_t)n;
         }
         if (s->kind == LFD_EVENTFD) {
             if (count < 8) return -L_EINVAL;
             s->ev_counter += *(const uint64_t*)buf;
+            sched_wake_poll((uint64_t)task_tgid(me));
             return 8;
         }
         if (s->kind == LFD_SND_PCM) {
@@ -1867,7 +1869,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                     uint32_t rem = (uint32_t)timeout_ms - elapsed;
                     if (rem < step) step = rem;
                 }
-                sched_sleep_ms(step);
+                sched_sleep_poll_ms(step);
             }
         }
 
@@ -2660,7 +2662,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                     uint32_t rem = (uint32_t)timeout_ms - elapsed;
                     if (rem < step) step = rem;
                 }
-                sched_sleep_ms(step);
+                sched_sleep_poll_ms(step);
             }
         }
 
@@ -2751,7 +2753,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                     uint32_t rem = (uint32_t)timeout_ms - elapsed;
                     if (rem < step) step = rem;
                 }
-                sched_sleep_ms(step);
+                sched_sleep_poll_ms(step);
             }
         }
 
