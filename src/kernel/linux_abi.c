@@ -1254,6 +1254,12 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
     uint64_t c_end = c_start + 262144ULL;
     if (c_end > v_end) c_end = v_end;
 
+    // КРИТИЧНО: #PF обработчик в interrupts.asm не сохраняет XMM0..15!
+    // Сохраняем FPU/SSE контекст до sti/fs_lock/yield и восстанавливаем перед возвратом в Ring 3,
+    // иначе переключение на desktop.prg затирает XMM-регистры прямо посреди memcpy/Qt/JVM!
+    uint8_t fpu_save[512] __attribute__((aligned(16)));
+    __asm__ volatile("fxsave %0" : "=m"(fpu_save));
+
     // Разрешаем прерывания на время чтения с USB, чтобы курсор и таймер не замирали!
     __asm__ volatile("sti");
     fs_lock();
@@ -1268,11 +1274,12 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
     }
     if (rd_got < c_len) bzero_local(s_dp_buf + rd_got, c_len - rd_got);
 
+    int ok = 1;
     uint64_t* pml4 = (uint64_t*)me->cr3;
     for (uint64_t va = c_start; va < c_end; va += 4096ULL) {
         if (!vmm_page_present(pml4, va)) {
             void* phys = pmm_alloc_page();
-            if (!phys) { fs_unlock(); return 0; }
+            if (!phys) { ok = 0; break; }
             uint8_t* dst = (uint8_t*)PHYS_TO_VIRT(phys);
             const uint8_t* src = s_dp_buf + (va - c_start);
             uint64_t q = 512;
@@ -1280,13 +1287,15 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
             __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(q) :: "memory");
             if (!vmm_map_page(pml4, va, (uint64_t)phys, v_flags)) {
                 pmm_free_page(phys);
-                fs_unlock();
-                return 0;
+                ok = 0;
+                break;
             }
         }
     }
     fs_unlock();
-    return 1;
+    __asm__ volatile("cli");
+    __asm__ volatile("fxrstor %0" :: "m"(fpu_save));
+    return ok;
 }
 
 static int64_t lsys_mmap(task_t* me, uint64_t addr, uint64_t len, uint64_t prot,
