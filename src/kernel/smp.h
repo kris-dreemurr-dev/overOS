@@ -18,6 +18,7 @@
 #define SMP_MAX       16            // рабочих ядер, не считая основного
 #define SMP_AP_STACK  16384         // ядерный стек каждого рабочего ядра
 #define SMP_IPI_VEC   0xF0          // единый вектор: смотри флаги в слоте
+#define SMP_TIMER_VEC 0xF2          // one-shot таймер LAPIC на рабочих ядрах (сон без busy-spin)
 #define SMP_SPUR_VEC  0xFF          // ложное прерывание LAPIC
 
 // Сисколлы (номера 137..142, обёртки в ovos.h)

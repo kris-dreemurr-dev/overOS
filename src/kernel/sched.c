@@ -651,11 +651,9 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
     if ((flags & 0x01000000ULL) && child_tidptr && vmm_user_range_ok(child_tidptr, 4))
         *(uint32_t*)child_tidptr = (uint32_t)t->pid;
 
-    // Stage 2 SMP: распределяем вычислительные Linux-потоки (OpenJDK 27, Minecraft, Mesa llvmpipe)
-    // по свободным AP-ядрам; для Qt6/Telegram (активно зовущего net_drv/IPC из рабочих потоков)
-    // держим потоки на BSP во избежание AP/BSP deadlock до перевода net_drv/IPC на per-object локи.
-    int is_tg = (t->name[0] == 't' && t->name[1] == 'e' && t->name[2] == 'l' && t->name[3] == 'e');
-    int ap_idx = is_tg ? -1 : smp_start_linux_thread(t, t->cr3, t->fs_base, regs_frame, child_stack, (int)t->pid);
+    // Stage 3 SMP: распределяем Linux-потоки (Telegram Desktop, OpenJDK 27, Minecraft, Mesa llvmpipe)
+    // по всем свободным AP-ядрам! (ipc.c и net_drv защищены спинлоками, AP спят через LAPIC Timer)
+    int ap_idx = smp_start_linux_thread(t, t->cr3, t->fs_base, regs_frame, child_stack, (int)t->pid);
     if (ap_idx >= 0) {
         t->state = TASK_SLEEPING; // BSP-планировщик не трогает поток, пока он бежит на AP
         t->wait_flags = 0;

@@ -79,6 +79,7 @@ static int s_x2apic = 0;
 static volatile uint32_t* s_lapic = 0;
 static uint32_t s_bsp_apic = 0;
 static uint64_t s_pat = 0;
+static uint32_t s_lapic_ticks_per_ms = 0;
 static const char* s_status = "not started";
 
 // ---------------------------------------------------------------- мелочи
@@ -264,6 +265,22 @@ __attribute__((naked)) static void smp_spurious_stub(void) {
     __asm__ volatile ("iretq");
 }
 
+void smp_timer_handler(void) {
+    lapic_eoi();
+}
+
+__attribute__((naked)) static void smp_timer_stub(void) {
+    __asm__ volatile (
+        "push %rax\n\t push %rbx\n\t push %rcx\n\t push %rdx\n\t push %rsi\n\t"
+        "push %rdi\n\t push %rbp\n\t push %r8\n\t push %r9\n\t push %r10\n\t"
+        "push %r11\n\t push %r12\n\t push %r13\n\t push %r14\n\t push %r15\n\t"
+        "call smp_timer_handler\n\t"
+        "pop %r15\n\t pop %r14\n\t pop %r13\n\t pop %r12\n\t pop %r11\n\t"
+        "pop %r10\n\t pop %r9\n\t pop %r8\n\t pop %rbp\n\t pop %rdi\n\t"
+        "pop %rsi\n\t pop %rdx\n\t pop %rcx\n\t pop %rbx\n\t pop %rax\n\t"
+        "iretq\n\t");
+}
+
 // Исключение на рабочем ядре: для Linux-потока сначала пробуем доставить POSIX-сигнал!
 void smp_ap_exception(uint64_t* frame) {
     smp_cpu_t* c = this_cpu();
@@ -419,7 +436,19 @@ int smp_init(int expected_threads) {
     }
 
     idt_set_gate(SMP_IPI_VEC, smp_ipi_stub, 0);
+    idt_set_gate(SMP_TIMER_VEC, smp_timer_stub, 0);
     idt_set_gate(SMP_SPUR_VEC, smp_spurious_stub, 0);
+
+    // Калибруем частоту LAPIC Timer на BSP (10 мс по TSC), чтобы AP-ядра спали в HLT
+    // вместо 100% busy-spin при futex(timeout) и nanosleep!
+    lapic_write(0x3E0, 0x3);             // делитель /16
+    lapic_write(0x320, 0x10000);         // masked one-shot
+    lapic_write(0x380, 0xFFFFFFFFU);
+    uint64_t cal_end = tsc_deadline(10);
+    while (rdtsc() < cal_end) cpu_pause();
+    uint32_t cal_elapsed = 0xFFFFFFFFU - lapic_read(0x390);
+    lapic_write(0x380, 0);
+    s_lapic_ticks_per_ms = cal_elapsed / 10U;
 
     // Трамплин на 0x8000 и его параметры
     uint8_t* dst = (uint8_t*)PHYS_TO_VIRT(TRAMPOLINE_PHYS);
@@ -639,6 +668,31 @@ void smp_ap_linux_exit(void) {
     ap_abandon(c);
 }
 
+// Сон AP-ядра в HLT до дедлайна dl_tsc (0% CPU, сохраняет Turbo Boost на 15W i5-4210U!)
+static void ap_hlt_until(smp_cpu_t* c, uint64_t dl_tsc) {
+    uint64_t now = rdtsc();
+    if (now >= dl_tsc) return;
+    if (s_lapic_ticks_per_ms > 0) {
+        uint64_t per = g_tsc_per_ms ? g_tsc_per_ms : 3000000ULL;
+        uint64_t rem_ms = (dl_tsc - now) / per;
+        if (rem_ms == 0) rem_ms = 1;
+        if (rem_ms > 500) rem_ms = 500;
+        uint64_t cnt = rem_ms * (uint64_t)s_lapic_ticks_per_ms;
+        if (cnt > 0xFFFFFFFFULL) cnt = 0xFFFFFFFFULL;
+        if (cnt < 100) cnt = 100;
+        lapic_write(0x3E0, 0x3);                // делитель /16
+        lapic_write(0x320, SMP_TIMER_VEC);      // one-shot, unmasked
+        lapic_write(0x380, (uint32_t)cnt);
+        uint64_t t = rdtsc();
+        __asm__ volatile ("sti; hlt; cli" ::: "memory");
+        c->idle_tsc += rdtsc() - t;
+        lapic_write(0x380, 0);                  // останавливаем таймер (мог проснуться от IPI раньше)
+        lapic_write(0x320, 0x10000);            // mask
+    } else {
+        cpu_pause();
+    }
+}
+
 int smp_ap_futex_wait(uint64_t uaddr, uint32_t expected, int timeout_ms) {
     smp_cpu_t* c = this_cpu();
     if (!vmm_user_range_ok(uaddr, 4)) return -14;
@@ -651,7 +705,7 @@ int smp_ap_futex_wait(uint64_t uaddr, uint32_t expected, int timeout_ms) {
         if (c->stop) ap_abandon(c);
         if (dl && rdtsc() >= dl) { c->wait_addr = 0; return -110; } // ETIMEDOUT
         if (dl) {
-            cpu_pause();
+            ap_hlt_until(c, dl);
         } else {
             uint64_t t = rdtsc();
             __asm__ volatile ("sti; hlt; cli" ::: "memory");
@@ -681,6 +735,6 @@ void smp_ap_sleep_ms(uint32_t ms) {
     uint64_t dl = tsc_deadline(ms);
     while (rdtsc() < dl) {
         if (c->stop) ap_abandon(c);
-        cpu_pause();
+        ap_hlt_until(c, dl);
     }
 }

@@ -58,12 +58,23 @@ static void k_copy(void* d, const void* s, uint64_t n) {
     __asm__ volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
 }
 
+static volatile int s_ipc_lock = 0;
+static inline void ipc_spin_lock(void) {
+    while (__atomic_test_and_set(&s_ipc_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+static inline void ipc_spin_unlock(void) {
+    __atomic_clear(&s_ipc_lock, __ATOMIC_RELEASE);
+}
+
 int ipc_send(task_t* from, int dst_pid, const void* data, uint32_t len) {
     if (!from || len > IPC_MSG_MAX) return -1;
     if (!sched_pid_is_process((uint64_t)dst_pid)) return -1;
 
     uint64_t fl;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    ipc_spin_lock();
     ipc_box_t* b = box_get(dst_pid);
     int r = -1;
     // Коалесцируем высокочастотные события движения мыши (WP_EV_MOUSE=10, kind=0) и WP_FRAME_DONE(15),
@@ -74,6 +85,7 @@ int ipc_send(task_t* from, int dst_pid, const void* data, uint32_t len) {
         if (prev->len == len && prev->sender_pid == (int32_t)from->pid && *(const uint32_t*)prev->data == ntype) {
             if (ntype == 15 /* WP_FRAME_DONE */) {
                 k_copy(prev->data, data, len);
+                ipc_spin_unlock();
                 sched_wake_ipc((uint64_t)dst_pid);
                 __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
                 return 0;
@@ -84,6 +96,7 @@ int ipc_send(task_t* from, int dst_pid, const void* data, uint32_t len) {
                 // kind == 0 (MOVE) и те же кнопки -> обновляем координаты на месте!
                 if (np[4] == 0 && pp[4] == 0 && np[5] == pp[5]) {
                     k_copy(prev->data, data, len);
+                    ipc_spin_unlock();
                     sched_wake_ipc((uint64_t)dst_pid);
                     __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
                     return 0;
@@ -99,10 +112,14 @@ int ipc_send(task_t* from, int dst_pid, const void* data, uint32_t len) {
         m->reserved = 0;
         k_copy(m->data, data, len);
         b->head++;
+        ipc_spin_unlock();
         sched_wake_ipc((uint64_t)dst_pid);     // получатель спит в ipc_recv — будим
         r = 0;
     } else if (b) {
+        ipc_spin_unlock();
         r = -2;                                 // очередь получателя полна
+    } else {
+        ipc_spin_unlock();
     }
     __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
     return r;
@@ -114,11 +131,21 @@ int ipc_has_message(int pid) {
 }
 
 static int box_pop(task_t* me, ipc_msg_t* out) {
+    uint64_t fl;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+    ipc_spin_lock();
     ipc_box_t* b = box_find((int)me->pid);
-    if (!b || b->head == b->tail) { me->ipc_pending = 0; return 0; }
+    if (!b || b->head == b->tail) {
+        me->ipc_pending = 0;
+        ipc_spin_unlock();
+        __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
+        return 0;
+    }
     k_copy(out, &b->msgs[b->tail % IPC_QUEUE_LEN], sizeof(ipc_msg_t));
     b->tail++;
     me->ipc_pending = (b->head != b->tail);
+    ipc_spin_unlock();
+    __asm__ volatile("pushq %0; popfq" :: "r"(fl) : "memory", "cc");
     return 1;
 }
 

@@ -1768,9 +1768,9 @@ int64_t linux_syscall_dispatch(linux_regs_t* r) {
         }
     }
 
-    // Сериализуем общие сисколлы с AP-ядер через BKL (кроме блокирующих poll/epoll/read,
-    // чтобы не держать спинлок во время сна).
-    int is_blocking = (nr == 0 || nr == 7 || nr == 45 || nr == 47 || nr == 202 || nr == 232 || nr == 271 || nr == 281);
+    // Сериализуем общие сисколлы с AP-ядер через BKL (кроме блокирующих read/write/poll/epoll/connect/send/recv,
+    // чтобы не держать спинлок во время сна или сетевого ожидания).
+    int is_blocking = (nr == 0 || nr == 1 || nr == 7 || nr == 42 || nr == 44 || nr == 45 || nr == 47 || nr == 202 || nr == 232 || nr == 271 || nr == 281);
     int need_bkl = (on_ap && !is_blocking);
     if (need_bkl) linux_bkl_lock();
     int64_t ret = linux_syscall_dispatch_inner(r);
