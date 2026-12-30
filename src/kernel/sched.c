@@ -48,6 +48,9 @@ void sched_task_fpu_capture(task_t* t) {
 static void task_init_um(task_t* t) {
     task_fpu_clean(t);
     t->arg[0] = '\0';
+    t->exe[0] = '\0';
+    t->mm_freed = 0;
+    t->cpu_ticks = 0;
     t->wake_tick = 0;
     t->wait_flags = 0;
     t->ipc_pending = 0;
@@ -505,6 +508,10 @@ task_t* sched_spawn_process(const char* name, uint64_t cr3, uint64_t mem_size,
     void* t_phys = pmm_alloc_page();
     if (!t_phys) return NULL;
     task_t* t = (task_t*)PHYS_TO_VIRT(t_phys);
+    {
+        uint64_t* zp = (uint64_t*)t;
+        for (int zi = 0; zi < 512; zi++) zp[zi] = 0;
+    }
     void* kst_phys = pmm_alloc_pages(PROC_KSTACK_SIZE / 4096);
     if (!kst_phys) { pmm_free_page(t_phys); return NULL; }
     void* stack = (void*)PHYS_TO_VIRT(kst_phys);
@@ -605,6 +612,10 @@ task_t* sched_spawn_thread(const void* regs_frame, uint64_t child_stack,
     void* t_phys = pmm_alloc_page();
     if (!t_phys) return NULL;
     task_t* t = (task_t*)PHYS_TO_VIRT(t_phys);
+    {
+        uint64_t* zp = (uint64_t*)t;
+        for (int zi = 0; zi < 512; zi++) zp[zi] = 0;
+    }
     void* kst_phys = pmm_alloc_pages(PROC_KSTACK_SIZE / 4096);
     if (!kst_phys) { pmm_free_page(t_phys); return NULL; }
     void* stack = (void*)PHYS_TO_VIRT(kst_phys);

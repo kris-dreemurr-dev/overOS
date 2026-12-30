@@ -1413,7 +1413,7 @@ int linux_demand_page_fault(uint64_t cr2, uint64_t err_code) {
         }
     }
     fs_unlock();
-    // На x86_64 отсутствующие страницы (non-present) не кэшируются в TLB -> IPI не нужен
+    if (ok) smp_flush_space(me->cr3); // гарантируем когерентность TLB/paging-cache между BSP и AP
     if (!on_ap) __asm__ volatile("cli");
     __asm__ volatile("fxrstor %0" :: "m"(fpu_save));
     return ok;
