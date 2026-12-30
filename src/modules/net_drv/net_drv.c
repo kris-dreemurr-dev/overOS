@@ -924,6 +924,7 @@ static void send_arp_request(uint32_t target_ip) {
 #define OV_TCP_SEND    11
 #define OV_TCP_RECV    12
 #define OV_TCP_CLOSE   13
+#define OV_TCP_POLL    14
 
 #define TCP_MAX_SOCKS  4
 #define TCP_RX_SIZE    65536
@@ -1342,6 +1343,20 @@ static int64_t net_udp_ioctl(uint64_t op, uint64_t arg1, uint64_t arg2) {
         ts->rx_tail += take;
         net_unlock();
         return (int64_t)take;
+    }
+    if (op == OV_TCP_POLL) {
+        int idx = (int)arg1;
+        if (idx < 0 || idx >= TCP_MAX_SOCKS) return 0;
+        tcp_sock_t* ts = &s_tcp_socks[idx];
+        net_poll();
+        net_lock();
+        uint32_t avail = ts->rx_head - ts->rx_tail;
+        int st = ts->state;
+        net_unlock();
+        int mask = 0;
+        if (avail > 0 || st == TCPS_CLOSED || st == TCPS_CLOSE_WAIT) mask |= 1; // POLLIN
+        if (st == TCPS_ESTABLISHED) mask |= 4;                                  // POLLOUT
+        return mask;
     }
     if (op == OV_TCP_CLOSE) {
         int idx = (int)arg1;

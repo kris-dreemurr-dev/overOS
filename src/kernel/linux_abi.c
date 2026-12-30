@@ -1475,6 +1475,23 @@ static int lfd_is_readable(task_t* me, linux_fd_t* s, int wait_ms) {
     return 0;
 }
 
+static uint32_t lfd_poll_events(task_t* me, linux_fd_t* s, uint32_t want) {
+    if (!s) return 0;
+    if (s->kind == LFD_TCP && s->net_idx >= 0) {
+        int64_t m = net_drv_call(14 /* OV_TCP_POLL */, (uint64_t)s->net_idx, 0);
+        if (m < 0) return 0;
+        return ((uint32_t)m) & want;
+    }
+    if (s->kind == LFD_UDP && s->net_idx >= 0) {
+        return want & 4U; // POLLOUT
+    }
+    if (s->kind == LFD_PIPE_W) {
+        return want & 4U; // POLLOUT
+    }
+    if ((want & 1U) && lfd_is_readable(me, s, 0) > 0) return 1U;
+    return 0;
+}
+
 static int64_t lsys_fstat(task_t* me, int fd, void* out) {
     if (!vmm_user_range_ok((uint64_t)out, 144)) return -L_EFAULT;
     if (fd >= 0 && fd <= 2) {
@@ -1646,8 +1663,9 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                 for (uint64_t i = 0; i < nfds; i++) {
                     fds[i].revents = 0;
                     linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
-                    if (s && lfd_is_readable(me, s, 0) > 0) {
-                        fds[i].revents = 1; // POLLIN
+                    uint32_t ev = lfd_poll_events(me, s, (uint32_t)(uint16_t)fds[i].events);
+                    if (ev) {
+                        fds[i].revents = (int16_t)ev;
                         ready++;
                     }
                 }
@@ -2186,8 +2204,14 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 49: // bind
         case 50: // listen (QLocalServer single-instance lock в Telegram Desktop!)
         case 54: // setsockopt
-        case 55: // getsockopt
+        case 55: { // getsockopt(fd, level, optname, optval, optlen) — обнуляем SO_ERROR!
+            if (a4 && a5 && vmm_user_range_ok(a5, 4)) {
+                uint32_t len = *(uint32_t*)a5;
+                if (len > 64) len = 64;
+                if (len && vmm_user_range_ok(a4, len)) bzero_local((void*)a4, len);
+            }
             return 0;
+        }
 
         case 46: // sendmsg
             return lsys_sendmsg(me, (int)a1, (const linux_msghdr_t*)a2, a3);
@@ -2428,8 +2452,9 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                 int ready = 0;
                 for (int i = 0; i < ep->ep_count && ready < maxev; i++) {
                     linux_fd_t* s = lfd_find(task_tgid(me), ep->ep_items[i].fd);
-                    if (s && lfd_is_readable(me, s, 0) > 0) {
-                        out[ready].events = 1; // EPOLLIN
+                    uint32_t ev = lfd_poll_events(me, s, ep->ep_items[i].events);
+                    if (ev) {
+                        out[ready].events = ev;
                         out[ready].data   = ep->ep_items[i].data;
                         ready++;
                     }
@@ -2514,8 +2539,9 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                 for (uint64_t i = 0; i < nfds; i++) {
                     fds[i].revents = 0;
                     linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
-                    if (s && lfd_is_readable(me, s, 0) > 0) {
-                        fds[i].revents = 1;
+                    uint32_t ev = lfd_poll_events(me, s, (uint32_t)(uint16_t)fds[i].events);
+                    if (ev) {
+                        fds[i].revents = (int16_t)ev;
                         ready++;
                     }
                 }
