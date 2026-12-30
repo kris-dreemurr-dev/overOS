@@ -1486,19 +1486,27 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (nfds > 32) return -L_EINVAL;
             if (nfds && !vmm_user_range_ok(a1, nfds * sizeof(linux_pollfd_t))) return -L_EFAULT;
             linux_pollfd_t* fds = (linux_pollfd_t*)a1;
-            int ready = 0;
-            for (uint64_t i = 0; i < nfds; i++) {
-                fds[i].revents = 0;
-                linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
-                if (s && lfd_is_readable(me, s, nfds == 1 ? timeout_ms : 0) > 0) {
-                    fds[i].revents = 1; // POLLIN
-                    ready++;
+            uint32_t start = timer_ticks;
+            for (;;) {
+                int ready = 0;
+                for (uint64_t i = 0; i < nfds; i++) {
+                    fds[i].revents = 0;
+                    linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
+                    if (s && lfd_is_readable(me, s, 0) > 0) {
+                        fds[i].revents = 1; // POLLIN
+                        ready++;
+                    }
                 }
+                if (ready > 0 || timeout_ms == 0) return ready;
+                uint32_t step = 10;
+                if (timeout_ms > 0) {
+                    uint32_t elapsed = timer_ticks - start;
+                    if (elapsed >= (uint32_t)timeout_ms) return 0;
+                    uint32_t rem = (uint32_t)timeout_ms - elapsed;
+                    if (rem < step) step = rem;
+                }
+                sched_sleep_ms(step);
             }
-            if (ready == 0 && timeout_ms > 0 && nfds != 1) {
-                sched_sleep_ms((uint32_t)timeout_ms);
-            }
-            return ready;
         }
 
         case 8: // lseek
@@ -2248,19 +2256,27 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (maxev <= 0 || maxev > 64) return -L_EINVAL;
             if (!vmm_user_range_ok(a2, (uint64_t)maxev * sizeof(linux_epoll_event_t))) return -L_EFAULT;
             linux_epoll_event_t* out = (linux_epoll_event_t*)a2;
-            int ready = 0;
-            for (int i = 0; i < ep->ep_count && ready < maxev; i++) {
-                linux_fd_t* s = lfd_find(task_tgid(me), ep->ep_items[i].fd);
-                if (s && lfd_is_readable(me, s, ep->ep_count == 1 ? timeout_ms : 0) > 0) {
-                    out[ready].events = 1; // EPOLLIN
-                    out[ready].data   = ep->ep_items[i].data;
-                    ready++;
+            uint32_t start = timer_ticks;
+            for (;;) {
+                int ready = 0;
+                for (int i = 0; i < ep->ep_count && ready < maxev; i++) {
+                    linux_fd_t* s = lfd_find(task_tgid(me), ep->ep_items[i].fd);
+                    if (s && lfd_is_readable(me, s, 0) > 0) {
+                        out[ready].events = 1; // EPOLLIN
+                        out[ready].data   = ep->ep_items[i].data;
+                        ready++;
+                    }
                 }
+                if (ready > 0 || timeout_ms == 0) return ready;
+                uint32_t step = 10;
+                if (timeout_ms > 0) {
+                    uint32_t elapsed = timer_ticks - start;
+                    if (elapsed >= (uint32_t)timeout_ms) return 0;
+                    uint32_t rem = (uint32_t)timeout_ms - elapsed;
+                    if (rem < step) step = rem;
+                }
+                sched_sleep_ms(step);
             }
-            if (ready == 0 && timeout_ms > 0 && ep->ep_count != 1) {
-                sched_sleep_ms((uint32_t)(timeout_ms > 50 ? 50 : timeout_ms));
-            }
-            return ready;
         }
 
         case 218: // set_tid_address
@@ -2317,7 +2333,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
 
         case 271: { // ppoll(fds, nfds, tmo_p, sigmask)
             uint64_t nfds = a2;
-            int timeout_ms = 50;
+            int timeout_ms = -1;
             if (a3 && vmm_user_range_ok(a3, sizeof(linux_timespec_t))) {
                 const linux_timespec_t* ts = (const linux_timespec_t*)a3;
                 timeout_ms = (int)(ts->tv_sec * 1000 + ts->tv_nsec / 1000000);
@@ -2325,17 +2341,27 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             if (nfds > 32) return -L_EINVAL;
             if (nfds && !vmm_user_range_ok(a1, nfds * sizeof(linux_pollfd_t))) return -L_EFAULT;
             linux_pollfd_t* fds = (linux_pollfd_t*)a1;
-            int ready = 0;
-            for (uint64_t i = 0; i < nfds; i++) {
-                fds[i].revents = 0;
-                linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
-                if (s && lfd_is_readable(me, s, nfds == 1 ? timeout_ms : 0) > 0) {
-                    fds[i].revents = 1;
-                    ready++;
+            uint32_t start = timer_ticks;
+            for (;;) {
+                int ready = 0;
+                for (uint64_t i = 0; i < nfds; i++) {
+                    fds[i].revents = 0;
+                    linux_fd_t* s = lfd_find(task_tgid(me), fds[i].fd);
+                    if (s && lfd_is_readable(me, s, 0) > 0) {
+                        fds[i].revents = 1;
+                        ready++;
+                    }
                 }
+                if (ready > 0 || timeout_ms == 0) return ready;
+                uint32_t step = 10;
+                if (timeout_ms > 0) {
+                    uint32_t elapsed = timer_ticks - start;
+                    if (elapsed >= (uint32_t)timeout_ms) return 0;
+                    uint32_t rem = (uint32_t)timeout_ms - elapsed;
+                    if (rem < step) step = rem;
+                }
+                sched_sleep_ms(step);
             }
-            if (ready == 0 && timeout_ms > 0 && nfds != 1) sched_sleep_ms((uint32_t)(timeout_ms > 50 ? 50 : timeout_ms));
-            return ready;
         }
 
         case 273: // set_robust_list
