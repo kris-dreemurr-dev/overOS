@@ -34,6 +34,16 @@ static int64_t vfs_fat32_read(vfs_node_t* node, uint64_t offset, uint64_t size, 
 // на запись и записать всё одним write). Запись дальше — дописывание/правка: файл
 // читается, меняется нужный кусок и записывается заново (FAT-драйвер пока умеет только целиком).
 static int64_t vfs_fat32_write(vfs_node_t* node, uint64_t offset, uint64_t size, const uint8_t* buffer) {
+    if (size == 0) return 0;
+    if (offset <= 0xFFFFFFFFULL && size <= 0xFFFFFFFFULL) {
+        fs_lock();
+        int wa = fs_write_at(node->name, (uint32_t)offset, buffer, (uint32_t)size);
+        fs_unlock();
+        if (wa >= 0) return wa;
+        if (wa == -1) return -1;
+        // wa == -2: ФС без in-place write_at (FAT32/btrfs) — идём в fallback
+    }
+
     if (offset == 0) {
         fs_lock();
         int written = fs_write_file(node->name, buffer, (uint32_t)size);

@@ -37,7 +37,7 @@ static uint8_t cmos_read_reg(uint8_t reg) {
 }
 static uint8_t bcd_to_bin(uint8_t v) { return (uint8_t)((v & 0x0F) + ((v >> 4) * 10)); }
 
-static int64_t rtc_unix_time(void) {
+static int64_t rtc_unix_time_hw(void) {
     uint8_t sec = cmos_read_reg(0x00), min = cmos_read_reg(0x02), hr = cmos_read_reg(0x04);
     uint8_t day = cmos_read_reg(0x07), mon = cmos_read_reg(0x08), yr = cmos_read_reg(0x09);
     uint8_t regb = cmos_read_reg(0x0B);
@@ -57,6 +57,21 @@ static int64_t rtc_unix_time(void) {
     return days * 86400LL + (int64_t)hr * 3600LL + (int64_t)min * 60LL + (int64_t)sec;
 }
 
+// Кэшированные часы realtime: сверяем с CMOS раз в 60 с вместо 7 inb/outb на каждый clock_gettime()!
+static int64_t  s_rtc_base_unix = 0;
+static uint32_t s_rtc_base_tick = 0;
+static int      s_rtc_inited    = 0;
+
+static int64_t rtc_unix_time(void) {
+    uint32_t now = timer_ticks;
+    if (!s_rtc_inited || (uint32_t)(now - s_rtc_base_tick) >= 60000U) {
+        s_rtc_base_unix = rtc_unix_time_hw();
+        s_rtc_base_tick = now;
+        s_rtc_inited    = 1;
+    }
+    return s_rtc_base_unix + (int64_t)((uint32_t)(now - s_rtc_base_tick) / 1000U);
+}
+
 static inline int task_tgid(task_t* t) {
     if (!t) return 0;
     return (int)(t->tgid ? t->tgid : t->pid);
@@ -74,15 +89,17 @@ static inline uint32_t bswap32(uint32_t v) {
     return ((v & 0xFFU) << 24) | ((v & 0xFF00U) << 8) | ((v >> 8) & 0xFF00U) | ((v >> 24) & 0xFFU);
 }
 
-// --- Очередь ожидания futex ---
-#define FUTEX_MAX_WAITERS 32
+// --- Очередь ожидания futex (128 слотов с поколением gen против гонки переиспользования) ---
+#define FUTEX_MAX_WAITERS 128
 typedef struct {
     int      used;
+    uint32_t gen;
     uint64_t cr3;
     uint64_t uaddr;
     task_t*  task;
 } futex_waiter_t;
 static futex_waiter_t s_futex_waiters[FUTEX_MAX_WAITERS];
+static uint32_t       s_futex_gen = 1;
 
 static volatile int s_linux_bkl = 0;
 static inline void linux_bkl_lock(void) {
@@ -121,16 +138,19 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
     for (int i = 0; i < FUTEX_MAX_WAITERS; i++) {
         if (!s_futex_waiters[i].used) { slot = i; break; }
     }
-    if (slot < 0) { sched_sleep_ms(1); return 0; }
+    if (slot < 0) { sched_sleep_ms(1); return -11; }
 
-    s_futex_waiters[slot].used  = 1;
+    uint32_t my_gen = ++s_futex_gen;
+    if (!my_gen) my_gen = ++s_futex_gen;
+    s_futex_waiters[slot].gen   = my_gen;
     s_futex_waiters[slot].cr3   = me->cr3;
     s_futex_waiters[slot].uaddr = uaddr;
     s_futex_waiters[slot].task  = me;
+    s_futex_waiters[slot].used  = 1;
 
     uint32_t start = timer_ticks;
     int timed_out = 0;
-    while (s_futex_waiters[slot].used) {
+    while (s_futex_waiters[slot].used && s_futex_waiters[slot].gen == my_gen) {
         if (*(volatile uint32_t*)uaddr != expected) break;
         if (timeout_ms >= 0 && (int32_t)(timer_ticks - start) >= timeout_ms) {
             timed_out = 1;
@@ -148,7 +168,7 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
         sched_yield();
         me->wait_flags = 0;
     }
-    s_futex_waiters[slot].used = 0;
+    if (s_futex_waiters[slot].gen == my_gen) s_futex_waiters[slot].used = 0;
     return timed_out ? -110 : 0; // -ETIMEDOUT при истечении таймаута
 }
 
@@ -244,7 +264,7 @@ static linux_sig_thread_t* sig_thread_get(int tid, int create) {
 #define LINUX_FD_BASE   200
 #define LINUX_FD_SLOTS  128
 #define PIPE_BUF_SIZE   4096
-#define EPOLL_MAX_ITEMS 32
+#define EPOLL_MAX_ITEMS 64
 
 enum {
     LFD_NONE    = 0,
@@ -824,6 +844,29 @@ static int64_t lsys_read(task_t* me, int fd, void* buf, uint64_t count) {
             if (s->ev_counter == 0) return -L_EAGAIN;
             *(uint64_t*)buf = s->ev_counter;
             s->ev_counter = 0;
+            return 8;
+        }
+        if (s->kind == LFD_TIMERFD) {
+            if (count < 8) return -L_EINVAL;
+            if (s->timer_exp == 0) return -L_EAGAIN;
+            uint32_t now = timer_ticks;
+            if ((int32_t)(now - s->timer_exp) < 0) {
+                if (s->nonblock) return -L_EAGAIN;
+                while (s->timer_exp != 0 && (int32_t)(timer_ticks - s->timer_exp) < 0) {
+                    sched_sleep_ms(5);
+                }
+                if (s->timer_exp == 0) return -L_EAGAIN;
+                now = timer_ticks;
+            }
+            uint64_t exp = 1;
+            if (s->timer_int > 0) {
+                uint32_t over = (uint32_t)(now - s->timer_exp);
+                exp += (uint64_t)(over / s->timer_int);
+                s->timer_exp += (uint32_t)(exp * s->timer_int);
+            } else {
+                s->timer_exp = 0; // однократный таймер — снимаем готовность POLLIN!
+            }
+            *(uint64_t*)buf = exp;
             return 8;
         }
         return -L_EINVAL;
@@ -1505,8 +1548,10 @@ static uint32_t lfd_poll_events(task_t* me, linux_fd_t* s, uint32_t want) {
     if (s->kind == LFD_UDP && s->net_idx >= 0) {
         return want & 4U; // POLLOUT
     }
-    if (s->kind == LFD_PIPE_W) {
-        return want & 4U; // POLLOUT
+    if (s->kind == LFD_PIPE_W && s->pipe_idx >= 0) {
+        linux_pipe_t* p = &s_pipes[s->pipe_idx];
+        if (p->readers == 0) return 8U; // POLLERR
+        return (p->count < PIPE_BUF_SIZE) ? (want & 4U) : 0;
     }
     if ((want & 1U) && lfd_is_readable(me, s, 0) > 0) return 1U;
     return 0;
@@ -1707,7 +1752,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                     }
                 }
                 if (ready > 0 || timeout_ms == 0) return ready;
-                uint32_t step = 10;
+                uint32_t step = 4;
                 if (timeout_ms > 0) {
                     uint32_t elapsed = timer_ticks - start;
                     if (elapsed >= (uint32_t)timeout_ms) return 0;
@@ -2436,10 +2481,17 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             linux_fd_t* ep = lfd_find(task_tgid(me), (int)a1);
             if (!ep || ep->kind != LFD_EPOLL) return -L_EBADF;
             int op = (int)a2, tfd = (int)a3;
-            if (op == 1) { // EPOLL_CTL_ADD
+            if (op == 1) { // EPOLL_CTL_ADD (защита от дубликатов)
                 if (!vmm_user_range_ok(a4, sizeof(linux_epoll_event_t))) return -L_EFAULT;
-                if (ep->ep_count >= EPOLL_MAX_ITEMS) return -L_ENOMEM;
                 const linux_epoll_event_t* ev = (const linux_epoll_event_t*)a4;
+                for (int i = 0; i < ep->ep_count; i++) {
+                    if (ep->ep_items[i].fd == tfd) {
+                        ep->ep_items[i].events = ev->events;
+                        ep->ep_items[i].data   = ev->data;
+                        return 0;
+                    }
+                }
+                if (ep->ep_count >= EPOLL_MAX_ITEMS) return -L_ENOMEM;
                 ep->ep_items[ep->ep_count].fd     = tfd;
                 ep->ep_items[ep->ep_count].events = ev->events;
                 ep->ep_items[ep->ep_count].data   = ev->data;
@@ -2493,7 +2545,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                     }
                 }
                 if (ready > 0 || timeout_ms == 0) return ready;
-                uint32_t step = 10;
+                uint32_t step = 4;
                 if (timeout_ms > 0) {
                     uint32_t elapsed = timer_ticks - start;
                     if (elapsed >= (uint32_t)timeout_ms) return 0;
@@ -2579,7 +2631,7 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
                     }
                 }
                 if (ready > 0 || timeout_ms == 0) return ready;
-                uint32_t step = 10;
+                uint32_t step = 4;
                 if (timeout_ms > 0) {
                     uint32_t elapsed = timer_ticks - start;
                     if (elapsed >= (uint32_t)timeout_ms) return 0;
@@ -2729,17 +2781,22 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
             const char* newp = (nr == 82) ? (const char*)a2 : (const char*)a4;
             if (!oldp || !newp || !vmm_user_str_ok((uint64_t)oldp, 256) || !vmm_user_str_ok((uint64_t)newp, 256))
                 return -L_EFAULT;
+            if (str_eq(oldp, newp)) return 0;
             fs_lock();
-            uint32_t sz = fs_file_exists(oldp) ? fs_file_size(oldp) : 0;
-            if (sz > 0 && sz <= 1024 * 1024) {
-                static uint8_t ren_buf[1024 * 1024];
+            int rr = fs_rename(oldp, newp);
+            if (rr == 0) { fs_unlock(); return 0; }
+            if (rr == -1) { fs_unlock(); return -L_ENOENT; }
+            // Fallback для ФС без атомарного rename (FAT32/btrfs): копируем <= 1 МБ, удаляем ТОЛЬКО при успехе!
+            if (!fs_file_exists(oldp)) { fs_unlock(); return -L_ENOENT; }
+            uint32_t sz = fs_file_size(oldp);
+            if (sz > 1024 * 1024) { fs_unlock(); return -L_ENOSYS; } // НИКОГДА не уничтожаем файлы > 1 МБ!
+            static uint8_t ren_buf[1024 * 1024];
+            if (sz == 0) {
+                if (!fs_write_file(newp, "", 0)) { fs_unlock(); return -L_EINVAL; }
+                fs_remove_file(oldp);
+            } else {
                 int r = fs_read_file(oldp, ren_buf, sz);
-                if (r > 0) {
-                    fs_write_file(newp, ren_buf, (uint32_t)r);
-                    fs_remove_file(oldp);
-                }
-            } else if (fs_file_exists(oldp)) {
-                fs_write_file(newp, "", 0);
+                if (r <= 0 || !fs_write_file(newp, ren_buf, (uint32_t)r)) { fs_unlock(); return -L_EINVAL; }
                 fs_remove_file(oldp);
             }
             fs_unlock();

@@ -394,6 +394,33 @@ int fs_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_wri
     return fat32_write_file(p, in_buffer, bytes_to_write);
 }
 
+int fs_write_at(const char* name, uint32_t offset, const void* in_buffer, uint32_t bytes_to_write) {
+    fs_wd_set("write_at", name);
+    const char* p; int vol = fs_route(name, &p);
+    if (vol < 0 && in_media(p)) return -1;
+    int vidx = fs_vol_idx(vol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2) {
+        char absp[512]; fs_resolve_vol_abs(vol, p, absp, sizeof(absp));
+        return ext2_write_at(vidx, absp, offset, in_buffer, bytes_to_write);
+    }
+    return -2; // не поддерживается этой ФС (вызывающий использует RMW fallback)
+}
+
+int fs_rename(const char* old_name, const char* new_name) {
+    fs_wd_set("rename", old_name);
+    const char* op; int ovol = fs_route(old_name, &op);
+    const char* np; int nvol = fs_route(new_name, &np);
+    if (ovol != nvol) return -2; // разные тома
+    int vidx = fs_vol_idx(ovol), fst = mount_vol_fs(vidx);
+    if (fst == FS_EXT2) {
+        char oabs[512], nabs[512];
+        fs_resolve_vol_abs(ovol, op, oabs, sizeof(oabs));
+        fs_resolve_vol_abs(nvol, np, nabs, sizeof(nabs));
+        return ext2_rename(vidx, oabs, nabs) ? 0 : -1;
+    }
+    return -2;
+}
+
 int fs_remove_file(const char* name) {
     fs_wd_set("remove", name);
     const char* p; int vol = fs_route(name, &p);

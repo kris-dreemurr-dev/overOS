@@ -16,6 +16,23 @@ uint32_t  g_screen_w = 0;
 uint32_t  g_screen_h = 0;
 uint32_t  g_buf_bytes = 0;
 int       g_fb_fd = -1;
+static uint32_t g_gpu_bo_handle = 0;
+
+typedef struct {
+    uint64_t size, va;
+    uint32_t handle, pad;
+} dt_gpu_bo_t;
+
+typedef struct {
+    uint32_t handle, src_pitch;
+    int32_t  x, y, w, h;
+} dt_gpu_present_t;
+
+static inline int64_t dt_sys_gpu(uint64_t op, uint64_t a, uint64_t b) {
+    int64_t ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(148ULL), "b"(op), "c"(a), "d"(b) : "memory");
+    return ret;
+}
 
 void gfx_init(int fb_fd) {
     g_fb_fd = fb_fd;
@@ -31,7 +48,19 @@ void gfx_init(int fb_fd) {
     }
 
     g_buf_bytes = g_screen_w * g_screen_h * 4;
-    g_backbuffer = (uint32_t*)sys_sbrk((int64_t)g_buf_bytes);
+    g_gpu_bo_handle = 0;
+    // На Intel Haswell (HD 4400) размещаем backbuffer прямо в постоянном GPU BO (GGTT),
+    // чтобы gfx_present() мог копировать кадр аппаратным BCS BLT без лишней копии через CPU!
+    if (dt_sys_gpu(0, 0, 0) > 0) {
+        dt_gpu_bo_t bo = { g_buf_bytes, 0, 0, 0 };
+        if (dt_sys_gpu(4, (uint64_t)(uintptr_t)&bo, 0) == 0 && bo.va && bo.handle) {
+            g_backbuffer = (uint32_t*)(uintptr_t)bo.va;
+            g_gpu_bo_handle = bo.handle;
+        }
+    }
+    if (!g_backbuffer) {
+        g_backbuffer = (uint32_t*)sys_sbrk((int64_t)g_buf_bytes);
+    }
 
     // Шрифт интерфейса читается из /sys/fonts/ui.ttf. Не нашёлся — рисуем
     // растровым 8x16: интерфейс останется читаемым, просто «консольным».
@@ -391,21 +420,29 @@ void gfx_draw_cursor(int mx, int my, int shape) {
 }
 
 void gfx_present(void) {
+    if (g_gpu_bo_handle && g_screen_w && g_screen_h) {
+        dt_gpu_present_t pr = { g_gpu_bo_handle, g_screen_w * 4, 0, 0, (int32_t)g_screen_w, (int32_t)g_screen_h };
+        if (dt_sys_gpu(8, (uint64_t)(uintptr_t)&pr, 0) == 0) return;
+    }
     if (g_fb_fd >= 0) {
         sys_lseek(g_fb_fd, 0, 0);
         sys_write(g_fb_fd, g_backbuffer, g_buf_bytes);
     }
 }
 
-// Вывести только строки [y0, y1): ядро пишет в LFB по смещению, а сравнение с
-// теневой копией идёт лишь по этим строкам. Для едущего курсора это два десятка
-// строк вместо всего экрана.
+// Вывести только строки [y0, y1): для крупных полос (>= 64 строк) на Intel Haswell
+// используем аппаратный BCS BLT из постоянного BO; мелкие полосы (курсор) — CPU.
 void gfx_present_rows(int y0, int y1) {
     if (g_fb_fd < 0 || !g_backbuffer) return;
     if (y0 < 0) y0 = 0;
     if (y1 > (int)g_screen_h) y1 = (int)g_screen_h;
     if (y1 <= y0) return;
     if (y0 == 0 && y1 == (int)g_screen_h) { gfx_present(); return; }
+
+    if (g_gpu_bo_handle && (y1 - y0) >= 64) {
+        dt_gpu_present_t pr = { g_gpu_bo_handle, g_screen_w * 4, 0, y0, (int32_t)g_screen_w, y1 - y0 };
+        if (dt_sys_gpu(8, (uint64_t)(uintptr_t)&pr, 0) == 0) return;
+    }
 
     uint32_t row = g_screen_w * 4;
     sys_lseek(g_fb_fd, (long)y0 * row, 0);

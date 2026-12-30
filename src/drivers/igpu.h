@@ -82,6 +82,15 @@ _Static_assert(sizeof(igpu_bo_t) == 24, "igpu_bo_t = ov_gpu_bo_t");
 int igpu_bo_create(igpu_bo_t* b, int pid, uint64_t cr3);
 int64_t igpu_bo_destroy(uint32_t handle, int pid, uint64_t cr3);   // байт освобождено или -2 (не его буфер)
 
+// ---- аппаратный вывод прямоугольника BO на экран Intel через BCS BLT (op 8) ----
+typedef struct {
+    uint32_t handle;          // handle BO владельца (созданный op 4)
+    uint32_t src_pitch;       // шаг источника в байтах (<= 65535)
+    int32_t  x, y, w, h;      // прямоугольник копирования (src и dst совпадают)
+} igpu_present_t;
+_Static_assert(sizeof(igpu_present_t) == 24, "igpu_present_t = 24 bytes");
+int igpu_user_present(const igpu_present_t* p, int pid);
+
 // ---- кадр с вершинным шейдером (op 6, igpu_vs.h) ----
 typedef struct {
     uint32_t vb;              // буфер вершин (r3d_vsvert_t, 32 байта)

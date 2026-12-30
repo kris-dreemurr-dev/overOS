@@ -399,12 +399,20 @@ static void ep_push(xhci_dev_t* d, uint64_t param, uint32_t status, uint32_t con
 // Код завершения последней передачи (для строки отчёта по порту)
 int xhci_last_cc = 0;
 
+static inline uint64_t xhci_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 // Дождаться события передачи ИМЕННО от нашего TRB: тот же слот, та же точка,
-// тот же адрес TRB. Раньше бралось первое попавшееся событие передачи, и одно
-// лишнее (например, о коротком пакете) сдвигало все дальнейшие ответы на один.
+// тот же адрес TRB. Резервный TSC-дедлайн гарантирует выход даже при IF=0!
 int xhci_wait_transfer(int slot, int dci, uint64_t trb_phys, xhci_trb_t* out, uint32_t ms) {
     extern uint32_t timer_ticks;
+    extern uint64_t g_tsc_per_ms;
     uint32_t start = *(volatile uint32_t*)&timer_ticks;
+    uint64_t t_per = g_tsc_per_ms ? g_tsc_per_ms : 2500000ULL;
+    uint64_t tsc_dl = xhci_rdtsc() + t_per * (uint64_t)(ms + 50);
     for (;;) {
         xhci_trb_t ev;
         if (xhci_event_wait(&ev, 1)) {
@@ -416,6 +424,7 @@ int xhci_wait_transfer(int slot, int dci, uint64_t trb_phys, xhci_trb_t* out, ui
             return 1;
         }
         if ((uint32_t)(*(volatile uint32_t*)&timer_ticks - start) > ms) return 0;
+        if (xhci_rdtsc() >= tsc_dl) return 0;
     }
 }
 

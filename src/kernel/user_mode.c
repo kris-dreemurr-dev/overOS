@@ -290,7 +290,7 @@ static int user_args_ok(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3) {
         case 147: return a1 != 1 || uptr_ok(a2, 64 * 64 * 4);
         case 148: return a1 == 1 ? uptr_ok(a2, sizeof(igpu_draw_t)) : a1 == 3 ? uptr_ok(a2, sizeof(igpu_stats_t)) :
                          a1 == 4 ? uptr_ok(a2, sizeof(igpu_bo_t)) : a1 == 6 ? uptr_ok(a2, sizeof(igpu_frame_t)) :
-                         a1 == 7 ? uptr_ok(a2, sizeof(igpu_zread_t)) : 1;
+                         a1 == 7 ? uptr_ok(a2, sizeof(igpu_zread_t)) : a1 == 8 ? uptr_ok(a2, sizeof(igpu_present_t)) : 1;
         case 129: return a2 == 0 || uptr_ok(a2, a3);
         case 116: case 117: return ustr_ok(a1) && ustr_ok(a2);
         case 155: return ustr_ok(a1) && (a2 == 0 || uptr_ok(a2, a3));
@@ -1292,6 +1292,12 @@ case 31: { // sys_execve(const char* filename, const char* args)
                 out->arb = z.arb;
                 out->tilectl = z.tilectl;
                 return (uint64_t)(int64_t)r;
+            }
+            if (arg1 == 8) {                                       // аппаратный BCS BLT прямоугольника BO на экран Intel
+                if (!visible) return 0;
+                igpu_present_t pr;
+                wm_copy(&pr, (const void*)arg2, sizeof pr);
+                return (uint64_t)(int64_t)igpu_user_present(&pr, (int)caller->pid);
             }
             return (uint64_t)-1;
         }

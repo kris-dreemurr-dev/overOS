@@ -26,6 +26,8 @@ void     fs_go_root(void);
 int      fs_change_dir(const char* name);
 int      fs_read_file(const char* name, void* out_buffer, uint32_t max_bytes);
 int      fs_write_file(const char* name, const void* in_buffer, uint32_t bytes_to_write);
+int      fs_write_at(const char* name, uint32_t offset, const void* in_buffer, uint32_t bytes_to_write);
+int      fs_rename(const char* old_name, const char* new_name);
 int      fs_remove_file(const char* name);
 int      fs_make_folder(const char* name);
 int      fs_file_exists(const char* name);

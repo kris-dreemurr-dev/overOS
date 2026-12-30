@@ -193,8 +193,10 @@ int wserver_poll(uint32_t wait_ms) {
                 case WP_RESIZE:
                     if (m.len >= sizeof(wp_newbuf_t) && (w = find_proto(s->win, m.sender_pid))) {
                         const wp_newbuf_t* nb = (const wp_newbuf_t*)m.data;
+                        int same_geom = (nb->w == w->w && nb->h == w->h);
                         window_apply_resize(w, nb->shm_id, nb->w, nb->h);
-                        changed = 1;
+                        if (same_geom) w->committed = 1; // двойная буферизация SHM: не перерисовываем весь рабочий стол!
+                        else changed = 1;
                     }
                     break;
                 case WP_CURSOR:

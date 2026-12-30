@@ -145,16 +145,86 @@ static int e2_name_eq(const char* a, uint32_t alen, const char* b) {
     return 1;
 }
 
+// Кэш чистых блоков метаданных/каталогов/косвенных указателей ext2 (4 МБ = 1024 × 4 КБ).
+// Срезает 8–10 повторных USB-чтений на каждый запрос Demand Paging / stat / read_at.
+#define E2_CACHE_SLOTS 1024
+typedef struct {
+    uint32_t gen;
+    int      disk;
+    uint32_t part_lba;
+    uint32_t blk;
+    uint16_t bsize;
+} e2_cache_tag_t;
+
+static e2_cache_tag_t s_e2_ctag[E2_CACHE_SLOTS];
+static uint8_t        s_e2_cdata[E2_CACHE_SLOTS][4096] __attribute__((aligned(64)));
+static uint32_t       s_e2_cgen = 1;
+
+static inline uint32_t e2_cache_idx(const ext2_vol_t* v, uint32_t blk) {
+    return (blk ^ (v->part_lba >> 3) ^ ((uint32_t)v->disk * 2654435761U)) & (E2_CACHE_SLOTS - 1);
+}
+
+static void e2_cache_invalidate_all(void) {
+    s_e2_cgen++;
+    if (s_e2_cgen == 0) {
+        e2_zero(s_e2_ctag, sizeof(s_e2_ctag));
+        s_e2_cgen = 1;
+    }
+}
+
+static void e2_cache_inval_range(const ext2_vol_t* v, uint32_t first_blk, uint32_t count) {
+    if (!v || !count) return;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t b = first_blk + i;
+        uint32_t idx = e2_cache_idx(v, b);
+        if (s_e2_ctag[idx].gen == s_e2_cgen &&
+            s_e2_ctag[idx].disk == v->disk &&
+            s_e2_ctag[idx].part_lba == v->part_lba &&
+            s_e2_ctag[idx].blk == b) {
+            s_e2_ctag[idx].gen = 0;
+        }
+    }
+}
+
 static int e2_read_blk(const ext2_vol_t* v, uint32_t blk, void* out) {
     if (!v || !v->mounted || v->disk < 0 || blk >= v->blocks_count) return 0;
+    uint32_t idx = e2_cache_idx(v, blk);
+    if (v->block_size <= 4096 &&
+        s_e2_ctag[idx].gen == s_e2_cgen &&
+        s_e2_ctag[idx].disk == v->disk &&
+        s_e2_ctag[idx].part_lba == v->part_lba &&
+        s_e2_ctag[idx].blk == blk &&
+        s_e2_ctag[idx].bsize == v->block_size) {
+        e2_copy(out, s_e2_cdata[idx], v->block_size);
+        return 1;
+    }
     uint32_t lba = v->part_lba + blk * v->sec_per_blk;
-    return blk_read(v->disk, lba, v->sec_per_blk, out);
+    if (!blk_read(v->disk, lba, v->sec_per_blk, out)) return 0;
+    if (v->block_size <= 4096) {
+        e2_copy(s_e2_cdata[idx], out, v->block_size);
+        s_e2_ctag[idx].gen      = s_e2_cgen;
+        s_e2_ctag[idx].disk     = v->disk;
+        s_e2_ctag[idx].part_lba = v->part_lba;
+        s_e2_ctag[idx].blk      = blk;
+        s_e2_ctag[idx].bsize    = (uint16_t)v->block_size;
+    }
+    return 1;
 }
 
 static int e2_write_blk(const ext2_vol_t* v, uint32_t blk, const void* in) {
     if (!v || !v->mounted || v->disk < 0 || blk >= v->blocks_count) return 0;
     uint32_t lba = v->part_lba + blk * v->sec_per_blk;
-    return blk_write(v->disk, lba, v->sec_per_blk, in);
+    if (!blk_write(v->disk, lba, v->sec_per_blk, in)) return 0;
+    if (v->block_size <= 4096) {
+        uint32_t idx = e2_cache_idx(v, blk);
+        e2_copy(s_e2_cdata[idx], in, v->block_size);
+        s_e2_ctag[idx].gen      = s_e2_cgen;
+        s_e2_ctag[idx].disk     = v->disk;
+        s_e2_ctag[idx].part_lba = v->part_lba;
+        s_e2_ctag[idx].blk      = blk;
+        s_e2_ctag[idx].bsize    = (uint16_t)v->block_size;
+    }
+    return 1;
 }
 
 static int e2_read_bgd(const ext2_vol_t* v, uint32_t grp, ext2_bgd_t* out) {
@@ -455,17 +525,59 @@ static int e2_set_file_blks_run(ext2_vol_t* v, ext2_inode_t* ino, uint32_t fblk,
     return 1;
 }
 
+// Пакетное освобождение блоков: сбрасывает биты в bitmap в RAM, пишет bitmap и BGD
+// 1 раз на группу, а суперблок — 1 раз в конце (вместо 7 USB-команд на каждый блок!).
+typedef struct {
+    int        active;
+    uint32_t   grp;
+    ext2_bgd_t bgd;
+    uint32_t   freed;
+} e2_free_batch_t;
+
+static void e2_free_batch_flush(ext2_vol_t* v, e2_free_batch_t* fb) {
+    if (!fb->active) return;
+    if (fb->freed > 0) {
+        e2_write_blk(v, fb->bgd.bg_block_bitmap, s_bm_buf);
+        fb->bgd.bg_free_blocks_count = (uint16_t)(fb->bgd.bg_free_blocks_count + fb->freed);
+        e2_write_bgd(v, fb->grp, &fb->bgd);
+        v->free_blocks += fb->freed;
+    }
+    fb->active = 0;
+    fb->freed  = 0;
+}
+
+static void e2_free_batch_add(ext2_vol_t* v, e2_free_batch_t* fb, uint32_t blk) {
+    if (blk < v->first_data_block || blk >= v->blocks_count) return;
+    uint32_t rel = blk - v->first_data_block;
+    uint32_t g   = rel / v->blocks_per_group;
+    uint32_t idx = rel % v->blocks_per_group;
+    if (!fb->active || fb->grp != g) {
+        e2_free_batch_flush(v, fb);
+        if (!e2_read_bgd(v, g, &fb->bgd)) return;
+        if (!e2_read_blk(v, fb->bgd.bg_block_bitmap, s_bm_buf)) return;
+        fb->active = 1;
+        fb->grp    = g;
+        fb->freed  = 0;
+    }
+    if (s_bm_buf[idx >> 3] & (1U << (idx & 7))) {
+        s_bm_buf[idx >> 3] &= (uint8_t)~(1U << (idx & 7));
+        fb->freed++;
+    }
+}
+
 static void e2_truncate_inode(ext2_vol_t* v, ext2_inode_t* ino) {
     uint32_t ptrs = v->block_size / 4;
+    e2_free_batch_t fb;
+    e2_zero(&fb, sizeof(fb));
     for (int i = 0; i < 12; i++) {
-        if (ino->i_block[i]) { e2_free_block(v, ino->i_block[i]); ino->i_block[i] = 0; }
+        if (ino->i_block[i]) { e2_free_batch_add(v, &fb, ino->i_block[i]); ino->i_block[i] = 0; }
     }
     if (ino->i_block[12]) {
         if (e2_read_blk(v, ino->i_block[12], s_ind_buf)) {
             uint32_t* p = (uint32_t*)s_ind_buf;
-            for (uint32_t i = 0; i < ptrs; i++) if (p[i]) e2_free_block(v, p[i]);
+            for (uint32_t i = 0; i < ptrs; i++) if (p[i]) e2_free_batch_add(v, &fb, p[i]);
         }
-        e2_free_block(v, ino->i_block[12]);
+        e2_free_batch_add(v, &fb, ino->i_block[12]);
         ino->i_block[12] = 0;
     }
     if (ino->i_block[13]) {
@@ -475,14 +587,16 @@ static void e2_truncate_inode(ext2_vol_t* v, ext2_inode_t* ino) {
                 if (!dp[i]) continue;
                 if (e2_read_blk(v, dp[i], s_ind_buf)) {
                     uint32_t* p = (uint32_t*)s_ind_buf;
-                    for (uint32_t j = 0; j < ptrs; j++) if (p[j]) e2_free_block(v, p[j]);
+                    for (uint32_t j = 0; j < ptrs; j++) if (p[j]) e2_free_batch_add(v, &fb, p[j]);
                 }
-                e2_free_block(v, dp[i]);
+                e2_free_batch_add(v, &fb, dp[i]);
             }
         }
-        e2_free_block(v, ino->i_block[13]);
+        e2_free_batch_add(v, &fb, ino->i_block[13]);
         ino->i_block[13] = 0;
     }
+    e2_free_batch_flush(v, &fb);
+    e2_sync_sb_counts(v);
     ino->i_size = 0;
     ino->i_blocks = 0;
 }
@@ -648,11 +762,13 @@ int ext2_mount_vol(int vol, int disk, uint32_t part_lba) {
     v->serial           = (uint32_t)sb->s_uuid[0] | ((uint32_t)sb->s_uuid[1] << 8) |
                           ((uint32_t)sb->s_uuid[2] << 16) | ((uint32_t)sb->s_uuid[3] << 24);
     for (int i = 0; i < 16 && sb->s_volume_name[i]; i++) v->label[i] = sb->s_volume_name[i];
+    e2_cache_invalidate_all();
     return 1;
 }
 
 void ext2_unmount_vol(int vol) {
     if (vol >= 0 && vol < EXT2_MAX_VOLS) { s_vols[vol].mounted = 0; s_vols[vol].disk = -1; }
+    e2_cache_invalidate_all();
 }
 
 void ext2_detach_disk(int vol) {
@@ -887,6 +1003,7 @@ int ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t le
 
         uint32_t lba = v->part_lba + first_pblk * v->sec_per_blk;
         if (!blk_write(v->disk, lba, got * v->sec_per_blk, s_run_buf)) break;
+        e2_cache_inval_range(v, first_pblk, got);
 
         if (!e2_set_file_blks_run(v, &ino, fblk, first_pblk, got)) break;
         ino.i_blocks += got * v->sec_per_blk;
@@ -902,6 +1019,109 @@ int ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t le
     e2_write_inode(v, ino_n, &ino);
     fs_lock_touch();
     return (done == len);
+}
+
+// Запись диапазона НА МЕСТЕ без усечения хвоста и без освобождения старых блоков!
+int ext2_write_at(int vol, const char* abs_path, uint32_t offset, const void* data, uint32_t len) {
+    if (vol < 0 || vol >= EXT2_MAX_VOLS || !s_vols[vol].mounted) return -1;
+    if (len == 0) return 0;
+    if (!data) return -1;
+    ext2_vol_t* v = &s_vols[vol];
+    uint32_t ino_n = e2_resolve(v, abs_path);
+    if (!ino_n) {
+        if (!ext2_touch(vol, abs_path)) return -1;
+        ino_n = e2_resolve(v, abs_path);
+        if (!ino_n) return -1;
+    }
+    ext2_inode_t ino;
+    if (!e2_read_inode(v, ino_n, &ino)) return -1;
+    if ((ino.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -1;
+
+    const uint8_t* src = (const uint8_t*)data;
+    uint32_t done = 0;
+    int allocated = 0;
+    static uint8_t s_wa_blk[4096] __attribute__((aligned(64)));
+
+    while (done < len) {
+        fs_lock_touch();
+        uint32_t pos   = offset + done;
+        uint32_t fblk  = pos / v->block_size;
+        uint32_t boff  = pos % v->block_size;
+        uint32_t chunk = v->block_size - boff;
+        if (chunk > len - done) chunk = len - done;
+
+        uint32_t pblk = e2_get_file_blk(v, &ino, fblk);
+        if (pblk == 0) {
+            uint32_t got = 0;
+            pblk = e2_alloc_run(v, 1, &got);
+            if (!pblk || !got) break;
+            e2_zero(s_wa_blk, v->block_size);
+            e2_copy(s_wa_blk + boff, src + done, chunk);
+            if (!e2_write_blk(v, pblk, s_wa_blk)) break;
+            if (!e2_set_file_blks_run(v, &ino, fblk, pblk, 1)) break;
+            ino.i_blocks += v->sec_per_blk;
+            allocated = 1;
+        } else if (boff == 0 && chunk == v->block_size) {
+            if (!e2_write_blk(v, pblk, src + done)) break;
+        } else {
+            if (!e2_read_blk(v, pblk, s_wa_blk)) break;
+            e2_copy(s_wa_blk + boff, src + done, chunk);
+            if (!e2_write_blk(v, pblk, s_wa_blk)) break;
+        }
+        done += chunk;
+    }
+
+    if (allocated) e2_sync_sb_counts(v);
+    if (offset + done > ino.i_size) ino.i_size = offset + done;
+    if (!e2_write_inode(v, ino_n, &ino)) return -1;
+    return (int)done;
+}
+
+// Атомарное переименование в пределах тома ext2 (меняет только записи каталогов, без копирования данных!)
+int ext2_rename(int vol, const char* old_abs, const char* new_abs) {
+    if (vol < 0 || vol >= EXT2_MAX_VOLS || !s_vols[vol].mounted || !old_abs || !new_abs) return 0;
+    ext2_vol_t* v = &s_vols[vol];
+    char old_leaf[256], new_leaf[256];
+    uint32_t old_parent = e2_split_parent(v, old_abs, old_leaf, sizeof(old_leaf));
+    uint32_t new_parent = e2_split_parent(v, new_abs, new_leaf, sizeof(new_leaf));
+    if (!old_parent || !new_parent || !old_leaf[0] || !new_leaf[0]) return 0;
+
+    uint32_t old_ino = e2_dir_lookup(v, old_parent, old_leaf);
+    if (!old_ino) return 0;
+
+    uint32_t dst_ino = e2_dir_lookup(v, new_parent, new_leaf);
+    if (dst_ino == old_ino) return 1; // тот же файл
+    if (dst_ino) {
+        if (!ext2_remove_file(vol, new_abs)) return 0;
+    }
+
+    ext2_inode_t oino;
+    if (!e2_read_inode(v, old_ino, &oino)) return 0;
+    uint8_t ftype = ((oino.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) ? EXT2_FT_DIR : EXT2_FT_REG;
+
+    // 1. Сначала создаём новую ссылку в целевом каталоге (если не хватило места — старая не пострадает!)
+    if (!e2_dir_add_entry(v, new_parent, new_leaf, old_ino, ftype)) return 0;
+
+    // 2. Убираем старую запись каталога (inode НЕ освобождается!)
+    ext2_inode_t pino;
+    if (!e2_read_inode(v, old_parent, &pino)) return 1;
+    uint32_t nblks = (pino.i_size + v->block_size - 1) / v->block_size;
+    for (uint32_t b = 0; b < nblks; b++) {
+        uint32_t pblk = e2_get_file_blk(v, &pino, b);
+        if (!pblk || !e2_read_blk(v, pblk, s_blk_buf)) continue;
+        uint32_t pos = 0;
+        while (pos + 8 <= v->block_size) {
+            ext2_dirent_t* de = (ext2_dirent_t*)(s_blk_buf + pos);
+            if (de->rec_len < 8 || pos + de->rec_len > v->block_size) break;
+            if (de->inode == old_ino && e2_name_eq(de->name, de->name_len, old_leaf)) {
+                de->inode = 0;
+                e2_write_blk(v, pblk, s_blk_buf);
+                return 1;
+            }
+            pos += de->rec_len;
+        }
+    }
+    return 1;
 }
 
 int ext2_remove_file(int vol, const char* abs_path) {

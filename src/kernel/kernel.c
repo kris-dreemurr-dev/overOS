@@ -1360,8 +1360,9 @@ void timer_isr_handler(void) {
     usb_hid_tick();
 
     // Вытесняем всегда, в том числе задачи в Ring 3 (у каждой свой стек входа в ядро)
+    // Квант 8 мс вместо 20 мс — в 2.5x быстрее отклик Desktop и ввода при нагрузке CPU.
     sched_preempt_counter++;
-    if (sched_preempt_counter >= 20) {
+    if (sched_preempt_counter >= 8) {
         sched_preempt_counter = 0;
         sched_yield();
     }

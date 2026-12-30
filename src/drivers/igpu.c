@@ -1527,6 +1527,29 @@ void igpu_pid_exit(int pid, uint64_t cr3) {
         if (s_gproc[i].pid == pid) { s_gproc[i].pid = 0; s_gproc[i].busy_us = 0; }
 }
 
+int igpu_user_present(const igpu_present_t* p, int pid) {
+    if (!p || pid <= 0 || !s_bcs.ok || s_bcs.dead) return -1;
+    uint32_t dst_gtt = 0;
+    if (!display_intel_surf(&dst_gtt)) return -1;
+    if (!screen_width || !screen_height || !screen_pitch || screen_pitch > 65535) return -1;
+    if (p->src_pitch == 0 || p->src_pitch > 65535 || p->w <= 0 || p->h <= 0) return -2;
+    if (p->x < 0 || p->y < 0 || p->x + p->w > (int)screen_width || p->y + p->h > (int)screen_height) return -2;
+
+    bo_t* bo = bo_get(p->handle, pid);
+    if (!bo) return -2;
+    uint64_t need = (uint64_t)(uint32_t)(p->y + p->h) * (uint64_t)p->src_pitch;
+    if (need > (uint64_t)bo->pages * 4096ULL) return -2;
+
+    __asm__ volatile("sfence" ::: "memory");
+    uint32_t seq = igpu_copy(dst_gtt, screen_pitch, p->x, p->y,
+                             bo_gtt(bo), p->src_pitch, p->x, p->y, p->w, p->h);
+    if (!seq) return -4;
+    if (!eng_wait(&s_bcs, seq, 50)) { s_bcs.dead = 1; return -4; }
+    extern uint32_t g_lfb_gen;
+    g_lfb_gen++;
+    return 0;
+}
+
 void igpu_command(const char* a) {
     while (*a == ' ') a++;
     if (!a[0]) {
@@ -1542,10 +1565,10 @@ void igpu_command(const char* a) {
         return;
     }
     if (a[0] == 'i') { if (igpu_init()) kputs("BLT запущен\n", 0x55FF55); return; }
-    if (a[0] == 't' && a[1] != 'e') { run_test(); return; }
+    if (a[0] == 't' && a[1] == 'e' && a[2] == 's') { run_test(); return; }
     if (a[0] == 'b') { run_bench(); return; }
     if (a[0] == '3') { run_3d(); return; }
-    if (a[0] == 't' && a[1] == 'e') {                     // gpu tex [dbg]
+    if (a[0] == 't' && a[1] == 'e' && a[2] == 'x') {      // gpu tex [dbg]
         const char* p = a;
         while (*p && *p != ' ') p++;
         while (*p == ' ') p++;

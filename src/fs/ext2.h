@@ -25,6 +25,8 @@ uint32_t ext2_file_size(int vol, const char* abs_path);
 int      ext2_read_file(int vol, const char* abs_path, void* out_buf, uint32_t max_bytes);
 int      ext2_read_at(int vol, const char* abs_path, uint32_t offset, void* out_buf, uint32_t max_bytes);
 int      ext2_write_file(int vol, const char* abs_path, const void* data, uint32_t len);
+int      ext2_write_at(int vol, const char* abs_path, uint32_t offset, const void* data, uint32_t len);
+int      ext2_rename(int vol, const char* old_abs, const char* new_abs);
 int      ext2_touch(int vol, const char* abs_path);
 int      ext2_make_folder(int vol, const char* abs_path);
 int      ext2_remove_file(int vol, const char* abs_path);
