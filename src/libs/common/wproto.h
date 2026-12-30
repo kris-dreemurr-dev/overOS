@@ -174,6 +174,8 @@ typedef struct {
 #define WP_MOD_SHIFT 0x01
 #define WP_MOD_CTRL  0x02
 #define WP_MOD_ALT   0x04
+#define WP_MOD_CAPS  0x08
+#define WP_MOD_RU    0x10
 
 typedef struct {
     uint32_t type;           // WP_EV_KEY

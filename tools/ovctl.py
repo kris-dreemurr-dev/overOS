@@ -22,6 +22,8 @@ OP_EXEC   = 9
 OP_RELOAD = 10
 OP_FBINFO = 11
 OP_FB2X   = 12
+OP_FB1X   = 14
+OP_DIAG   = 13
 
 def save_png_rgb(path, w, h, rgb_bytes):
     def chunk(tag, data):
@@ -66,7 +68,7 @@ def main():
         args = args[2:]
 
     if not args:
-        print("Usage: ovctl.py [--ip 192.168.0.100] <ping|ls|pull|cat|push|rm|mkdir|exec|reload> ...")
+        print("Usage: ovctl.py [--ip 192.168.0.100] <ping|diag|ls|pull|cat|push|rm|mkdir|exec|reload> ...")
         sys.exit(1)
 
     cmd = args[0]
@@ -77,6 +79,12 @@ def main():
         st, _, data = rpc(sock, ip, OP_PING)
         dt = (time.time() - t0) * 1000.0
         print(f"[OK {dt:.1f} ms] {data.decode('utf-8', 'replace')}")
+
+    elif cmd == "diag":
+        status, _, data = rpc(sock, ip, OP_DIAG, retries=2, timeout=0.5)
+        if status:
+            sys.exit(f"diag unavailable (status={status}, requires matching kernel + net.drv v5)")
+        print(data.decode("ascii", "replace"))
 
     elif cmd == "ls":
         path = args[1] if len(args) > 1 else "/"
@@ -155,26 +163,32 @@ def main():
         print(f"[OK] {data.decode('utf-8', 'replace')}")
 
     elif cmd == "screenshot":
-        out_path = args[1] if len(args) > 1 else "/tmp/overos_screen.png"
+        full_res = "--full" in args[1:]
+        pos_args = [a for a in args[1:] if a != "--full"]
+        out_path = pos_args[0] if pos_args else "/tmp/overos_screen.png"
         t0 = time.time()
         st, _, info = rpc(sock, ip, OP_FBINFO)
         if st != 0 or len(info) < 16:
             print(f"[ERR] FBINFO failed (status={st})")
             sys.exit(1)
         w, h, w2, h2 = struct.unpack("<IIII", info[:16])
-        total_px = w2 * h2
+        if full_res:
+            rw, rh, op_fb = w, h, OP_FB1X
+        else:
+            rw, rh, op_fb = w2, h2, OP_FB2X
+        total_px = rw * rh
         rgb = bytearray(total_px * 3)
         px = 0
         while px < total_px:
-            st, cnt, chunk_rgb = rpc(sock, ip, OP_FB2X, px, b"", timeout=1.0)
+            st, cnt, chunk_rgb = rpc(sock, ip, op_fb, px, b"", timeout=1.0)
             if st != 0 or cnt == 0:
-                print(f"[ERR] FB2X failed at px={px} (status={st})")
+                print(f"[ERR] FB failed at px={px} (status={st}, op={op_fb})")
                 sys.exit(1)
             rgb[px * 3:(px + cnt) * 3] = chunk_rgb[:cnt * 3]
             px += cnt
-        save_png_rgb(out_path, w2, h2, rgb)
+        save_png_rgb(out_path, rw, rh, rgb)
         dt = time.time() - t0
-        print(f"[OK] Скриншот {w2}x{h2} (экран {w}x{h}) снят за {dt:.2f} с -> {out_path}")
+        print(f"[OK] Скриншот {rw}x{rh} (экран {w}x{h}) снят за {dt:.2f} с -> {out_path}")
 
     else:
         print(f"Неизвестная команда: {cmd}")

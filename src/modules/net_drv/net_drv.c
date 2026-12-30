@@ -20,6 +20,8 @@
 #define OP_RELOAD 10
 #define OP_FBINFO 11
 #define OP_FB2X   12
+#define OP_DIAG   13
+#define OP_FB1X   14
 
 typedef struct {
     volatile uint32_t opts1;
@@ -566,7 +568,8 @@ static void exec_term_hook(const char* text) {
 // --- Обработчик пакетов удалённого агента ovlink (UDP:9090) ---
 static void handle_ovlink(const uint8_t* src_mac, uint32_t src_ip, uint16_t src_port,
                           const ovlink_pkt_t* req) {
-    static ovlink_pkt_t rep;
+    ovlink_pkt_t rep;
+    const int slow = req->op >= OP_LS && req->op <= OP_RELOAD;
     k_memset(&rep, 0, sizeof(rep));
     rep.magic[0]='O'; rep.magic[1]='V'; rep.magic[2]='L'; rep.magic[3]='K';
     rep.op  = req->op;
@@ -575,7 +578,7 @@ static void handle_ovlink(const uint8_t* src_mac, uint32_t src_ip, uint16_t src_
 
     if (req->op == OP_PING) {
         int p = 0;
-        k_append((char*)rep.data, 1024, &p, "overOS net.drv v4 | IP=");
+        k_append((char*)rep.data, 1024, &p, "overOS net.drv v6 | IP=");
         k_append_ip((char*)rep.data, 1024, &p, my_ip);
         k_append((char*)rep.data, 1024, &p, " | up=");
         k_append_u32((char*)rep.data, 1024, &p, (*g_api->timer_ticks_ptr) / 1000U);
@@ -584,6 +587,19 @@ static void handle_ovlink(const uint8_t* src_mac, uint32_t src_ip, uint16_t src_
         k_append((char*)rep.data, 1024, &p, " tx=");
         k_append_u32((char*)rep.data, 1024, &p, tx_count);
         rep.data_len = (uint32_t)p;
+    }
+    else if (req->op == OP_DIAG) {
+        rep.status = 99;
+        if (g_api->kernel_symbols) {
+            for (int i = 0; g_api->kernel_symbols[i].name; ++i) {
+                if (!k_streq(g_api->kernel_symbols[i].name, "tg_diag_snapshot")) continue;
+                typedef unsigned (*snap_fn)(char*, unsigned);
+                snap_fn fn = (snap_fn)(intptr_t)(int32_t)g_api->kernel_symbols[i].addr;
+                rep.data_len = fn((char*)rep.data, sizeof(rep.data));
+                rep.status = 0;
+                break;
+            }
+        }
     }
     else if (req->op == OP_LS) {
         char path[160];
@@ -661,7 +677,7 @@ static void handle_ovlink(const uint8_t* src_mac, uint32_t src_ip, uint16_t src_
     else if (req->op == OP_WDATA) {
         uint32_t off = req->arg1;
         uint32_t len = req->data_len;
-        if (!up_phys || len > 1024 || off + len > up_size) { rep.status = 4; goto send_rep; }
+        if (!up_phys || len > 1024 || off > up_size || len > up_size - off) { rep.status = 4; goto send_rep; }
         k_memcpy((uint8_t*)(DMAP_BASE + up_phys) + off, req->data, len);
     }
     else if (req->op == OP_WEND) {
@@ -785,9 +801,7 @@ static void handle_ovlink(const uint8_t* src_mac, uint32_t src_ip, uint16_t src_
         int p = 0;
         k_append((char*)rep.data, 1024, &p, "Reloading /drivers/net.drv...");
         rep.data_len = (uint32_t)p;
-        send_udp(src_mac, src_ip, OVLINK_PORT, src_port, &rep, (uint16_t)(16 + rep.data_len));
-        g_api->drv_request_reload("net");
-        return;
+        goto send_rep;
     }
     else if (req->op == OP_FBINFO) {
         uint32_t info[4];
@@ -825,12 +839,43 @@ static void handle_ovlink(const uint8_t* src_mac, uint32_t src_ip, uint16_t src_
         }
         rep.arg1 = cnt;
         rep.data_len = cnt * 3;
+    }
+    else if (req->op == OP_FB1X) {
+        if (!g_api->lfb || g_api->screen_width < 1 || g_api->screen_height < 1) {
+            rep.status = 1;
+            goto send_rep;
+        }
+        uint32_t w = (uint32_t)g_api->screen_width;
+        uint32_t h = (uint32_t)g_api->screen_height;
+        uint32_t total_px = w * h;
+        uint32_t stride_px = (uint32_t)(g_api->screen_pitch / 4);
+        if (stride_px < w) stride_px = w;
+
+        uint32_t start_px = req->arg1;
+        uint32_t cnt = 0;
+        uint8_t* dst = rep.data;
+        const volatile uint32_t* lfb = g_api->lfb;
+        while (cnt < 340 && (start_px + cnt) < total_px) {
+            uint32_t idx = start_px + cnt;
+            uint32_t y = idx / w;
+            uint32_t x = idx - y * w;
+            uint32_t px = lfb[y * stride_px + x];
+            dst[cnt * 3 + 0] = (uint8_t)((px >> 16) & 0xFF);
+            dst[cnt * 3 + 1] = (uint8_t)((px >> 8)  & 0xFF);
+            dst[cnt * 3 + 2] = (uint8_t)(px & 0xFF);
+            cnt++;
+        }
+        rep.arg1 = cnt;
+        rep.data_len = cnt * 3;
     } else {
         rep.status = 99;
     }
 
 send_rep:
+    if (slow) net_lock();
     send_udp(src_mac, src_ip, OVLINK_PORT, src_port, &rep, (uint16_t)(16 + rep.data_len));
+    if (slow) net_unlock();
+    if (req->op == OP_RELOAD) g_api->drv_request_reload("net");
 }
 
 // --- Ring-3 UDP-сокеты + ARP-кэш (сисколл 156) ---
@@ -1368,6 +1413,11 @@ static int64_t net_udp_ioctl(uint64_t op, uint64_t arg1, uint64_t arg2) {
         k_memcpy(out, rbuf + pos, first);
         if (take > first) k_memcpy(out + first, rbuf, take - first);
         ts->rx_tail += take;
+        // A sender stalled at a closed receive window needs a window update
+        // even when no further data packets arrive.
+        if (ts->state == TCPS_ESTABLISHED && TCP_RX_SIZE - avail < TCP_MSS &&
+            (TCP_RX_SIZE - avail + take >= TCP_MSS || avail == TCP_RX_SIZE))
+            tcp_send_seg(ts, TCP_ACK, 0, 0, ts->snd_nxt);
         net_unlock();
         return (int64_t)take;
     }
@@ -1402,6 +1452,25 @@ static int64_t net_udp_ioctl(uint64_t op, uint64_t arg1, uint64_t arg2) {
 }
 
 // --- Фоновый поллер драйвера (вызывается из drv_poll_thread каждые 2 мс и из ioctl) ---
+// Single-flight mailbox. The receive path also runs inside client
+// syscalls. Only the driver service thread may execute blocking RPCs.
+static struct {
+    uint8_t mac[6];
+    uint32_t ip;
+    uint16_t port;
+    ovlink_pkt_t pkt;
+    int state; // 0 empty, 1 queued, 2 running
+} control;
+
+static void service_poll(void) {
+    net_poll();
+    int queued = 1;
+    if (!__atomic_compare_exchange_n(&control.state, &queued, 2, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    handle_ovlink(control.mac, control.ip, control.port, &control.pkt);
+    __atomic_store_n(&control.state, 0, __ATOMIC_RELEASE);
+}
+
 static void net_poll(void) {
     if (!rtl_ok || !net_trylock()) return;
 
@@ -1471,7 +1540,18 @@ static void net_poll(void) {
             if (dport == OVLINK_PORT && plen >= 16) {
                 const ovlink_pkt_t* req = (const ovlink_pkt_t*)payload;
                 if (req->magic[0]=='O' && req->magic[1]=='V' && req->magic[2]=='L' && req->magic[3]=='K') {
-                    handle_ovlink(eth->src_mac, src_ip, sport, req);
+                    if (req->data_len > sizeof(req->data) || req->data_len > plen - 16U)
+                        continue;
+                    if (req->op >= OP_LS && req->op <= OP_RELOAD) {
+                        if (__atomic_load_n(&control.state, __ATOMIC_ACQUIRE)) continue;
+                        k_memcpy(control.mac, eth->src_mac, 6);
+                        control.ip = src_ip;
+                        control.port = sport;
+                        k_memcpy(&control.pkt, req, 16 + req->data_len);
+                        __atomic_store_n(&control.state, 1, __ATOMIC_RELEASE);
+                    } else {
+                        handle_ovlink(eth->src_mac, src_ip, sport, req);
+                    }
                 }
             } else if (plen > 0 && plen <= 1472 && udp_ring_phys) {
                 for (int s = 0; s < UDP_MAX_SOCKS; s++) {
@@ -1547,6 +1627,6 @@ int driver_entry(const devos_api_t* api, const char* args) {
     run_dhcp();
     g_api->drv_set_net_status(2, my_ip, gateway_ip, rtl_mac);
     if (g_api->drv_register_udp) g_api->drv_register_udp(net_udp_ioctl);
-    g_api->drv_register_hooks("net", net_poll, net_stop, net_status);
+    g_api->drv_register_hooks("net", service_poll, net_stop, net_status);
     return 0;
 }

@@ -667,11 +667,11 @@ void window_apply_resize(window_t* w, int shm_id, int nw, int nh) {
 
 void window_begin_move(window_t* w) {
     if (!w || !w->is_open || w->maximized) return;
+    if (g_press_win != w && !w->is_active) return;
     window_activate(w);
     g_dragging_win = w;
     g_drag_off_x = g_last_mx - w->x;
     g_drag_off_y = g_last_my - w->y;
-    g_press_win = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -685,7 +685,7 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
     int moved = (mx != s_last_mx || my != s_last_my);
     g_last_mx = mx;
     g_last_my = my;
-    if (g_press_win && left_pressed && moved) {
+    if (g_press_win && !g_dragging_win && left_pressed && moved) {
         proto_mouse(g_press_win, WP_MOUSE_MOVE, mx, my, 1);
     }
 
@@ -740,6 +740,7 @@ int window_handle_mouse(int mx, int my, int left_pressed, int prev_left_pressed)
     // 1. Если окно уже захвачено мышью — плавно передвигаем его
     if (g_dragging_win) {
         if (left_pressed) {
+            if (!moved) return 0;
             g_dragging_win->x = mx - g_drag_off_x;
             g_dragging_win->y = my - g_drag_off_y;
 
@@ -887,7 +888,11 @@ void window_post_key(uint8_t sc) {
             k.win = w->id;
             k.pressed = !(sc & 0x80);
             k.scancode = (sc & 0x7F) | (e0 ? 0x100 : 0);
-            k.mods = (g_kbd_shift ? WP_MOD_SHIFT : 0) | (g_kbd_ctrl ? WP_MOD_CTRL : 0) | (g_kbd_alt ? WP_MOD_ALT : 0);
+            k.mods = (g_kbd_shift ? WP_MOD_SHIFT : 0) |
+                     (g_kbd_ctrl  ? WP_MOD_CTRL  : 0) |
+                     (g_kbd_alt   ? WP_MOD_ALT   : 0) |
+                     (g_caps_on   ? WP_MOD_CAPS  : 0) |
+                     (g_layout_ru ? WP_MOD_RU    : 0);
             if (k.pressed && !e0 && !g_kbd_ctrl && !g_kbd_alt)
                 km_translate(sc & 0x7F, g_kbd_shift, g_caps_on, g_layout_ru, k.text);
             proto_send(w, &k, sizeof(k));

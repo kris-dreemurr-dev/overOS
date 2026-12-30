@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "linux_abi.h"
+#include "tg_diag.h"
 #include "sched.h"
 #include "smp.h"
 #include "ipc.h"
@@ -81,7 +82,11 @@ typedef struct {
     uint32_t serial;
     int      configured;
     int      win_creating;
+    wl_buf_t queued;
+    uint32_t reading, sent_tick, ack;
+    int failed;
     int      csd;               // 1 = клиентские декорации (Qt6/GTK3/Telegram): без системной шапки
+    int      maximized;         // 1 = развёрнуто (передаём XDG_TOPLEVEL_STATE_MAXIMIZED)
     int      pointer_inside;
     int      kbd_focused;
     int32_t  last_buttons;
@@ -259,6 +264,60 @@ static task_t* wl_leader(task_t* me) {
     return me;
 }
 
+static void submit_pending(task_t* me, wl_conn_t* c) {
+    // At most one Desktop reader. Retain the newest pending buffer while
+    // creating the window or waiting for the previous copy to finish.
+    wl_buf_t *b = &c->queued;
+    if (!b->id || c->reading || c->failed) return;
+    me = wl_leader(me);
+    if (c->desktop_pid <= 0) c->desktop_pid = ipc_lookup(WP_SERVICE_NAME);
+    if (c->desktop_pid <= 0) return;
+    int32_t eff_w = (b->stride >= b->w * 4 && !(b->stride & 3)) ? b->stride / 4 : b->w;
+    if (c->win_id < 0) {
+        if (c->win_creating) return;
+        shm_grant(me, b->shm_id, c->desktop_pid);
+        wp_create_t cr;
+        wl_zero(&cr, sizeof(cr));
+        cr.type = WP_CREATE;
+        cr.shm_id = b->shm_id;
+        cr.w = eff_w;
+        cr.h = b->h;
+        cr.flags = WP_FLAG_RESIZABLE | (c->csd ? WP_FLAG_BORDERLESS : 0);
+        const char* t = c->title[0] ? c->title : "Wayland ELF";
+        for (int i = 0; t[i] && i < 63; i++) cr.title[i] = t[i];
+        wl_copy(cr.app, "elf-wayland", sizeof("elf-wayland"));
+        if (ipc_send(wl_leader(me), c->desktop_pid, &cr, sizeof(cr))) return;
+        c->win_creating = 1;
+        c->win_w = eff_w;
+        c->win_h = b->h;
+        c->win_shm_id = b->shm_id;
+        diag_stage(D_CREATE);
+        return; // WP_CREATED is handled by the normal nonblocking IPC pump
+    }
+    if (eff_w != c->win_w || b->h != c->win_h || b->shm_id != c->win_shm_id) {
+        shm_grant(me, b->shm_id, c->desktop_pid);
+        wp_newbuf_t nb = {0};
+        nb.type = WP_RESIZE;
+        nb.win = c->win_id;
+        nb.shm_id = b->shm_id;
+        nb.w = eff_w;
+        nb.h = b->h;
+        if (ipc_send(wl_leader(me), c->desktop_pid, &nb, sizeof(nb))) return;
+        c->win_w = eff_w;
+        c->win_h = b->h;
+        c->win_shm_id = b->shm_id;
+    }
+    wp_commit_t cm = {0};
+    cm.type = WP_COMMIT;
+    cm.win = c->win_id;
+    cm.off = (uint32_t)b->offset / 4;
+    if (ipc_send(wl_leader(me), c->desktop_pid, &cm, sizeof(cm))) return;
+    c->reading = b->id;
+    c->sent_tick = timer_ticks;
+    b->id = 0;
+    diag_stage(D_COMMIT);
+}
+
 static void handle_commit(task_t* me, wl_conn_t* c) {
     me = wl_leader(me);
     if (!c->pending_buf_id) {
@@ -278,81 +337,11 @@ static void handle_commit(task_t* me, wl_conn_t* c) {
         wl_ser_puts("\n");
         return;
     }
-    if (c->win_id < 0) {
-        wl_ser_puts("[wl] commit NEW WIN w="); wl_ser_u32((uint32_t)b->w);
-        wl_ser_puts(" h="); wl_ser_u32((uint32_t)b->h);
-        wl_ser_puts(" shm="); wl_ser_u32((uint32_t)b->shm_id);
-        wl_ser_puts("\n");
-    }
-
-    if (c->desktop_pid <= 0) c->desktop_pid = ipc_lookup(WP_SERVICE_NAME);
-    if (c->desktop_pid <= 0) return;
-
-    int32_t eff_w = (b->stride >= b->w * 4 && (b->stride & 3) == 0) ? (b->stride / 4) : b->w;
-    if (c->win_id < 0) {
-        if (!c->win_creating) {
-            shm_grant(me, b->shm_id, c->desktop_pid);
-            wp_create_t cr;
-            wl_zero(&cr, sizeof(cr));
-            cr.type   = WP_CREATE;
-            cr.shm_id = b->shm_id;
-            cr.w      = eff_w;
-            cr.h      = b->h;
-            cr.flags  = WP_FLAG_RESIZABLE | (c->csd ? WP_FLAG_BORDERLESS : 0);
-            const char* t = c->title[0] ? c->title : "Wayland ELF";
-            for (int i = 0; t[i] && i < 63; i++) cr.title[i] = t[i];
-            const char* app = "elf-wayland";
-            for (int i = 0; app[i] && i < 23; i++) cr.app[i] = app[i];
-
-            if (ipc_send(me, c->desktop_pid, &cr, sizeof(cr)) == 0) {
-                c->win_creating = 1;
-                c->win_w        = eff_w;
-                c->win_h        = b->h;
-                c->win_shm_id   = b->shm_id;
-            }
-        }
-        if (c->win_creating) {
-            ipc_msg_t rep;
-            for (int tries = 0; tries < 16 && c->win_id < 0; tries++) {
-                if (ipc_recv(me, &rep, 200) <= 0) break;
-                if (rep.len >= sizeof(wp_created_t)) {
-                    const wp_created_t* r = (const wp_created_t*)rep.data;
-                    if (r->type == WP_CREATED) {
-                        c->win_id = r->win;
-                        break;
-                    }
-                }
-            }
-        }
-    } else if (eff_w != c->win_w || b->h != c->win_h || b->shm_id != c->win_shm_id) {
-        shm_grant(me, b->shm_id, c->desktop_pid);
-        wp_newbuf_t nb;
-        nb.type   = WP_RESIZE;
-        nb.win    = c->win_id;
-        nb.shm_id = b->shm_id;
-        nb.w      = eff_w;
-        nb.h      = b->h;
-        ipc_send(me, c->desktop_pid, &nb, sizeof(nb));
-        c->win_w      = eff_w;
-        c->win_h      = b->h;
-        c->win_shm_id = b->shm_id;
-    }
-
-    if (c->win_id >= 0) {
-        wp_commit_t cm;
-        cm.type = WP_COMMIT;
-        cm.win  = c->win_id;
-        cm.off  = (uint32_t)(b->offset / 4);
-        ipc_send(me, c->desktop_pid, &cm, sizeof(cm));
-    }
-
-    // Сигналим клиенту wl_buffer.release (op 0).
-    // wl_surface.frame callback НЕ завершаем мгновенно — ждём WP_FRAME_DONE от Desktop
-    // или >=16 мс (60 FPS pacing), иначе Qt6 крутит анимации на 500+ FPS и съедает 100% CPU!
-    emit_event_hdr(c, b->id, 0, 8);
-    if (c->frame_cb_id) {
-        c->frame_cb_tick = timer_ticks;
-    }
+    if (c->queued.id && c->queued.id != b->id && c->queued.id != c->reading)
+        emit_event_hdr(c, c->queued.id, 0, 8);
+    c->queued = *b;
+    if (c->frame_cb_id) c->frame_cb_tick = timer_ticks;
+    submit_pending(me, c);
 }
 
 static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
@@ -552,16 +541,18 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
                     mt.type = WP_SET_TITLE;
                     mt.win  = c->win_id;
                     for (uint32_t i = 0; i < n; i++) mt.title[i] = c->title[i];
-                    ipc_send(me, c->desktop_pid, &mt, sizeof(mt));
+                    ipc_send(wl_leader(me), c->desktop_pid, &mt, sizeof(mt));
                 }
             }
         } else if (op == 5 && c->win_id >= 0 && c->desktop_pid > 0) { // move(seat, serial)
             wp_simple_t mv = { WP_BEGIN_MOVE, c->win_id };
-            ipc_send(me, c->desktop_pid, &mv, sizeof(mv));
+            ipc_send(wl_leader(me), c->desktop_pid, &mv, sizeof(mv));
         } else if ((op == 9 || op == 10 || op == 13) && c->win_id >= 0 && c->desktop_pid > 0) {
             int st = (op == 9) ? WP_STATE_MAXIMIZE : (op == 10 ? WP_STATE_UNMAXIMIZE : WP_STATE_MINIMIZE);
+            if (op == 9) c->maximized = 1;
+            else if (op == 10) c->maximized = 0;
             wp_state_t ms = { WP_SET_STATE, c->win_id, st };
-            ipc_send(me, c->desktop_pid, &ms, sizeof(ms));
+            ipc_send(wl_leader(me), c->desktop_pid, &ms, sizeof(ms));
         }
         return;
     }
@@ -590,34 +581,75 @@ static inline void wl_spin_unlock(void) {
     __atomic_clear(&s_wl_lock, __ATOMIC_RELEASE);
 }
 
+// Called with BSP interrupts disabled. Never take the bridge lock from
+// ipc_send: it can also be called by the bridge itself. One frame in flight
+// permits one dedicated completion slot, independent of input queue pressure.
+int wl_desktop_ack(int desktop, int pid, int win) {
+    for (int i = 0; i < WL_MAX_CONNS; i++) {
+        wl_conn_t *c = &s_conns[i];
+        if (!c->used || c->pid != pid || c->desktop_pid != desktop ||
+            c->win_id != win || !c->reading) continue;
+        __atomic_store_n(&c->ack, 1, __ATOMIC_RELEASE);
+        sched_wake_poll(pid);
+        return 1;
+    }
+    return 0;
+}
+
+static void drain_ack(wl_conn_t* c) {
+    if (!__atomic_exchange_n(&c->ack, 0, __ATOMIC_ACQ_REL) || !c->reading) return;
+    if (c->reading != c->queued.id && find_buf(c,c->reading))
+        emit_event_hdr(c, c->reading, 0, 8);
+    c->reading = 0;
+    diag_stage(D_DONE);
+    uint32_t now = timer_ticks;
+    if (c->frame_cb_id && (uint32_t)(now - c->frame_cb_tick) >= 10U) {
+        uint32_t cb = c->frame_cb_id;
+        c->frame_cb_id = 0;
+        emit_callback_done(c, cb, now);
+    }
+}
+
 static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
     task_t* ldr = wl_leader(me);
     // КРИТИЧНО: никогда не усыпляем чужой task_t (лидера PID 7 на BSP) из дочернего/AP потока!
-    if (ldr != me || smp_on_ap()) wait_ms = 0;
+    drain_ack(c);
+    (void)wait_ms; // No sleep under s_wl_lock, including on the leader.
     ipc_msg_t m;
-    while (ipc_recv(ldr, &m, wait_ms) > 0) {
-        wait_ms = 0;
+    while (ipc_recv(ldr, &m, 0) > 0) {
         if (m.len < 4) continue;
         uint32_t type = *(const uint32_t*)m.data;
         uint32_t now  = timer_ticks;
 
-        if (type == WP_EV_CLOSE && c->toplevel_id) {
+        if (type == WP_CREATED && c->win_creating && m.sender_pid == c->desktop_pid &&
+            m.len >= sizeof(wp_created_t)) {
+            c->win_creating = 0;
+            c->win_id = ((const wp_created_t*)m.data)->win;
+            if (c->win_id < 0) c->failed = 1;
+            diag_stage(D_CREATED);
+        } else if (type == WP_EV_CLOSE && c->toplevel_id) {
             emit_event_hdr(c, c->toplevel_id, 1, 8); // xdg_toplevel.close
         } else if (type == WP_EV_RESIZE && m.len >= sizeof(wp_resize_t) && c->toplevel_id && c->xdg_surf_id) {
             const wp_resize_t* ev = (const wp_resize_t*)m.data;
-            emit_event_hdr(c, c->toplevel_id, 0, 24); // xdg_toplevel.configure(w, h, [ACTIVATED])
-            out_push_u32(c, (uint32_t)ev->w);
-            out_push_u32(c, (uint32_t)ev->h);
-            out_push_u32(c, 4);
-            out_push_u32(c, 4); // XDG_TOPLEVEL_STATE_ACTIVATED
+            if (c->maximized) {
+                emit_event_hdr(c, c->toplevel_id, 0, 28); // xdg_toplevel.configure(w, h, [MAXIMIZED, ACTIVATED])
+                out_push_u32(c, (uint32_t)ev->w);
+                out_push_u32(c, (uint32_t)ev->h);
+                out_push_u32(c, 8);
+                out_push_u32(c, 1); // XDG_TOPLEVEL_STATE_MAXIMIZED
+                out_push_u32(c, 4); // XDG_TOPLEVEL_STATE_ACTIVATED
+            } else {
+                emit_event_hdr(c, c->toplevel_id, 0, 24); // xdg_toplevel.configure(w, h, [ACTIVATED])
+                out_push_u32(c, (uint32_t)ev->w);
+                out_push_u32(c, (uint32_t)ev->h);
+                out_push_u32(c, 4);
+                out_push_u32(c, 4); // XDG_TOPLEVEL_STATE_ACTIVATED
+            }
             emit_event_hdr(c, c->xdg_surf_id, 0, 12); // xdg_surface.configure(serial)
             out_push_u32(c, ++c->serial);
-        } else if (type == WP_FRAME_DONE && c->frame_cb_id) {
-            if ((uint32_t)(now - c->frame_cb_tick) >= 10U) {
-                uint32_t cb = c->frame_cb_id;
-                c->frame_cb_id = 0;
-                emit_callback_done(c, cb, now);
-            }
+        } else if (type == WP_FRAME_DONE) {
+            // No reader was in flight at send time (e.g. a resize).
+            continue;
         } else if (type == WP_EV_MOUSE && m.len >= sizeof(wp_mouse_t) && c->pointer_id && c->surface_id) {
             const wp_mouse_t* ev = (const wp_mouse_t*)m.data;
             uint32_t fx = (uint32_t)(ev->x << 8);
@@ -728,18 +760,23 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
             if (ev->mods != c->last_mods) {
                 c->last_mods = ev->mods;
                 uint32_t dep = 0;
+                uint32_t lck = 0;
+                uint32_t grp = 0;
                 if (ev->mods & WP_MOD_SHIFT) dep |= 1U;
                 if (ev->mods & WP_MOD_CTRL)  dep |= 4U;
                 if (ev->mods & WP_MOD_ALT)   dep |= 8U;
+                if (ev->mods & WP_MOD_CAPS)  lck |= 2U;
+                if (ev->mods & WP_MOD_RU)    grp  = 1U;
                 emit_event_hdr(c, c->keyboard_id, 4, 28); // wl_keyboard.modifiers
                 out_push_u32(c, ++c->serial);
                 out_push_u32(c, dep);
                 out_push_u32(c, 0);
-                out_push_u32(c, 0);
-                out_push_u32(c, 0);
+                out_push_u32(c, lck);
+                out_push_u32(c, grp);
             }
         }
     }
+    submit_pending(me, c);
 }
 
 int wl_bridge_has_pid(int pid) {
@@ -772,7 +809,7 @@ void wl_bridge_close(int handle) {
     task_t* me = sched_get_current_task();
     if (me && c->win_id >= 0 && c->desktop_pid > 0) {
         wp_simple_t d = { WP_DESTROY, c->win_id };
-        ipc_send(me, c->desktop_pid, &d, sizeof(d));
+        ipc_send(wl_leader(me), c->desktop_pid, &d, sizeof(d));
     }
     c->used = 0;
 }
@@ -790,6 +827,7 @@ int64_t wl_bridge_write(task_t* me, int handle, const uint8_t* data, uint64_t le
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return -9;
     wl_conn_t* c = &s_conns[handle];
     wl_spin_lock();
+    drain_ack(c);
 
     for (int i = 0; i < n_shms && c->in_shm_cnt < 16; i++) {
         c->in_shms[c->in_shm_cnt++] = shm_ids[i];
@@ -836,7 +874,7 @@ int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, i
     // чтобы клавиши не застревали позади wl_buffer.release!
     pump_desktop_ipc(me, c, 0);
     wl_check_frame_cb(c);
-    while (c->out_len == 0 && !nonblock) {
+    while (!c->failed && c->out_len == 0 && !nonblock) {
         int has_cb = (c->frame_cb_id != 0);
         wl_spin_unlock();
         if (smp_on_ap() || wl_leader(me) != me) {
@@ -848,9 +886,10 @@ int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, i
         pump_desktop_ipc(me, c, 0);
         wl_check_frame_cb(c);
     }
+    if (c->failed) { wl_spin_unlock(); return -32; }
     if (c->out_len == 0) {
         wl_spin_unlock();
-        return 0;
+        return max_len ? -11 : 0;
     }
 
     uint32_t n = c->out_len;
@@ -868,10 +907,9 @@ int wl_bridge_poll(task_t* me, int handle, int timeout_ms) {
     wl_conn_t* c = &s_conns[handle];
     wl_spin_lock();
     wl_check_frame_cb(c);
-    if (c->out_len > 0) { wl_spin_unlock(); return 1; }
     pump_desktop_ipc(me, c, 0);
     wl_check_frame_cb(c);
-    int ready = (c->out_len > 0) ? 1 : 0;
+    int ready = c->failed || c->out_len > 0;
     wl_spin_unlock();
     (void)timeout_ms;
     return ready;
