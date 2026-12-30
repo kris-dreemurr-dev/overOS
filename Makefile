@@ -149,6 +149,8 @@ OVMARK_PRG := $(OVMARK_DIR)/overmark.prg
 
 OVINFO_DIR := $(SRC_DIR)/files/progs/overInfo
 OVINFO_PRG := $(OVINFO_DIR)/overinfo.prg
+OVMC_DIR   := $(SRC_DIR)/files/progs/overMC
+OVMC_PRG   := $(OVMC_DIR)/overmc.prg
 
 OVTERM_DIR := $(SRC_DIR)/files/progs/overTerm
 OVTERM_PRG := $(OVTERM_DIR)/ovterm.prg
@@ -435,6 +437,9 @@ $(OVMARK_PRG): FORCE
 $(OVINFO_PRG): FORCE
 	@if [ -d "$(OVINFO_DIR)" ]; then $(MAKE) -C $(OVINFO_DIR); fi
 
+$(OVMC_PRG): FORCE
+	@if [ -d "$(OVMC_DIR)" ]; then $(MAKE) -C $(OVMC_DIR); fi
+
 $(OVTERM_PRG): FORCE
 	@if [ -d "$(OVTERM_DIR)" ]; then $(MAKE) -C $(OVTERM_DIR); fi
 
@@ -455,7 +460,7 @@ $(OVCRAFT_LL): $(OVCRAFT_PRG) ;
 # -----------------------------------------------------------------------------
 # Создание раздела FAT32 и упаковка софта
 # -----------------------------------------------------------------------------
-$(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin $(MODULE_BINS) $(LIB_BINS) $(PROG_BINS) $(NET_DRV_BIN) $(AUDIO_DRV_BIN) $(DOOM_PRG) $(QUAKE_PRG) $(DESKTOP_PRG) $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVERIMAGES_PRG) $(OVPLAYER_PRG) $(OVTASK_PRG) $(OVMARK_PRG) $(OVINFO_PRG) $(OVTERM_PRG) $(OVSET_PRG) $(OVDRV_PRG) $(OVERWEB_PRG) $(OVCRAFT_PRG) $(OVCRAFT_LL) $(OVCRAFT_RES) tools/mkusers.py $(ACCOUNTS_STAMP) $(IMAGE_ASSETS)
+$(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin $(MODULE_BINS) $(LIB_BINS) $(PROG_BINS) $(NET_DRV_BIN) $(AUDIO_DRV_BIN) $(DOOM_PRG) $(QUAKE_PRG) $(DESKTOP_PRG) $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVERIMAGES_PRG) $(OVPLAYER_PRG) $(OVTASK_PRG) $(OVMARK_PRG) $(OVINFO_PRG) $(OVMC_PRG) $(OVTERM_PRG) $(OVSET_PRG) $(OVDRV_PRG) $(OVERWEB_PRG) $(OVCRAFT_PRG) $(OVCRAFT_LL) $(OVCRAFT_RES) tools/mkusers.py $(ACCOUNTS_STAMP) $(IMAGE_ASSETS)
 	@mkdir -p $(BUILD_DIR)
 	@python3 tools/mkusers.py $(BUILD_DIR)/etc "$(ROOT_PASS)" "$(OS_USER)" "$(OS_PASS)"
 	@echo ">>> Создаем раздел FAT32 на $(PART_SIZE_MB) МБ..."
@@ -498,7 +503,7 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	        for mod in $(INSTALL_MODULES); do [ -f "$(BUILD_DIR)/$$mod.sys" ] && cp -f $(BUILD_DIR)/$$mod.sys $(BUILD_DIR)/live_stage/utils/; done; \
 	        for prg in $(INSTALL_PROGS); do [ -f "$(BUILD_DIR)/$$prg.prg" ] && cp -f $(BUILD_DIR)/$$prg.prg $(BUILD_DIR)/live_stage/programs/; done; \
 	        cp -f $(DESKTOP_PRG) $(BUILD_DIR)/live_stage/autostart/desktop.prg 2>/dev/null || true; \
-	        cp -f $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVERIMAGES_PRG) $(OVPLAYER_PRG) $(OVTASK_PRG) $(OVMARK_PRG) $(OVINFO_PRG) $(OVTERM_PRG) $(OVSET_PRG) $(OVDRV_PRG) $(OVERWEB_PRG) $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
+	        cp -f $(OVERFILES_PRG) $(NOTEPAD_PRG) $(OVERIMAGES_PRG) $(OVPLAYER_PRG) $(OVTASK_PRG) $(OVMARK_PRG) $(OVINFO_PRG) $(OVMC_PRG) $(OVTERM_PRG) $(OVSET_PRG) $(OVDRV_PRG) $(OVERWEB_PRG) $(BUILD_DIR)/live_stage/desprogs/ 2>/dev/null || true; \
 	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/desprogs/overgram.elf 2>/dev/null || true; \
 	        cp -f $(SRC_DIR)/posix_apps/overgram/overgram.elf $(BUILD_DIR)/live_stage/cmd/bin/overgram.elf 2>/dev/null || true; \
 	        cp -f $(SRC_DIR)/posix_apps/posix_hello.elf $(SRC_DIR)/posix_apps/green_triangle.elf $(BUILD_DIR)/live_stage/cmd/bin/ 2>/dev/null || true; \
@@ -617,6 +622,9 @@ $(PART_IMG): $(UI_FONT_TTF) $(BUILD_DIR)/kernel.bin $(BUILD_DIR)/boot_stage1.bin
 	    if [ -f "$(OVINFO_PRG)" ]; then \
 	        mcopy -i $@ $(OVINFO_PRG) ::desprogs/overinfo.prg; \
 	    fi; \
+	    if [ -f "$(OVMC_PRG)" ]; then \
+	        mcopy -i $@ $(OVMC_PRG) ::desprogs/overmc.prg; \
+	    fi; \; \
 	    if [ -f "$(OVTERM_PRG)" ]; then \
 	        mcopy -i $@ $(OVTERM_PRG) ::desprogs/ovterm.prg; \
 	    fi; \

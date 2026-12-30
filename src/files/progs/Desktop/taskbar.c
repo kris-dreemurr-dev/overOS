@@ -6,9 +6,52 @@
 #include "theme.h"
 #include "settings.h"
 #include "icons.h"
+#include "app_icons_argb.h"
 #include "greeter.h"
 #include "wproto.h"
 #include "ovos.h"
+
+static void draw_argb_icon_24(int x, int y, const uint32_t* px) {
+    if (!g_backbuffer || !px) return;
+    for (int r = 0; r < 24; r++) {
+        int py = y + r;
+        if (py < 0 || py >= (int)g_screen_h) continue;
+        uint32_t* dst = g_backbuffer + (uint32_t)py * g_screen_w;
+        for (int c = 0; c < 24; c++) {
+            int pxx = x + c;
+            if (pxx < 0 || pxx >= (int)g_screen_w) continue;
+            uint32_t s = px[r * 24 + c];
+            uint32_t a = s >> 24;
+            if (a == 0) continue;
+            if (a == 255) {
+                dst[pxx] = s & 0x00FFFFFFU;
+            } else {
+                uint32_t d = dst[pxx];
+                uint32_t ia = 255U - a;
+                uint32_t rr = (((s >> 16) & 0xFFU) * a + ((d >> 16) & 0xFFU) * ia) / 255U;
+                uint32_t gg = (((s >>  8) & 0xFFU) * a + ((d >>  8) & 0xFFU) * ia) / 255U;
+                uint32_t bb = (( s        & 0xFFU) * a + ( d        & 0xFFU) * ia) / 255U;
+                dst[pxx] = (rr << 16) | (gg << 8) | bb;
+            }
+        }
+    }
+}
+
+static int str_icontains_local(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    for (int i = 0; hay[i]; i++) {
+        int j = 0;
+        while (needle[j] && hay[i + j]) {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            j++;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
 
 int        g_active_popup = POPUP_NONE;
 uint32_t   g_popup_timer = 0;
@@ -737,24 +780,14 @@ void taskbar_render(int mouse_x, int mouse_y, const rtc_time_t* t) {
         if (svg && gfx_icon(svg, 24) >= 0) {
             gfx_icon_draw(icon_x, icon_y, svg, 24, tint);
         } else {
-            // Значок Telegram (бумажный самолётик в фирменном голубом цвете)
-            int is_tg = 0;
-            const char* chk = svg ? svg : (win ? win->title : 0);
-            if (chk) {
-                for (int k = 0; chk[k]; k++) {
-                    if ((chk[k] == 't' || chk[k] == 'T') &&
-                        (chk[k+1] == 'e' || chk[k+1] == 'E') &&
-                        (chk[k+2] == 'l' || chk[k+2] == 'L') &&
-                        (chk[k+3] == 'e' || chk[k+3] == 'E') &&
-                        (chk[k+4] == 'g' || chk[k+4] == 'G')) { is_tg = 1; break; }
-                }
-            }
-            if (is_tg) {
-                static const uint16_t icon_tg[16] = {
-                    0x0000, 0x0006, 0x001E, 0x007E, 0x01FE, 0x07FE, 0x1FFE, 0x7FFC,
-                    0x3FF8, 0x07F8, 0x06F8, 0x0670, 0x0430, 0x0010, 0x0000, 0x0000
-                };
-                gfx_draw_mono_icon(x + (DOCK_ITEM_W - 16) / 2, bar_y + DOCK_ICON_Y, icon_tg, 0x2AABEE, 0, 0);
+            // Официальные полноцветные 24x24 иконки Telegram и Minecraft
+            const char* chk1 = svg ? svg : "";
+            const char* chk2 = (win && win->title[0]) ? win->title : "";
+            if (str_icontains_local(chk1, "teleg") || str_icontains_local(chk2, "teleg")) {
+                draw_argb_icon_24(icon_x, icon_y, g_icon_telegram_24);
+            } else if (str_icontains_local(chk1, "mc26") || str_icontains_local(chk1, "overmc") ||
+                       str_icontains_local(chk1, "minecraft") || str_icontains_local(chk2, "minecraft")) {
+                draw_argb_icon_24(icon_x, icon_y, g_icon_minecraft_24);
             } else {
                 // В программе нет значка — рисуем тот, что прислало её окно
                 const uint16_t* ico = (win && win->has_icon && win->icon) ? win->icon : icon_placeholder;
