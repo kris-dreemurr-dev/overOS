@@ -760,19 +760,16 @@ static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
             if (ev->mods != c->last_mods) {
                 c->last_mods = ev->mods;
                 uint32_t dep = 0;
-                uint32_t lck = 0;
-                uint32_t grp = 0;
                 if (ev->mods & WP_MOD_SHIFT) dep |= 1U;
                 if (ev->mods & WP_MOD_CTRL)  dep |= 4U;
                 if (ev->mods & WP_MOD_ALT)   dep |= 8U;
-                if (ev->mods & WP_MOD_CAPS)  lck |= 2U;
-                if (ev->mods & WP_MOD_RU)    grp  = 1U;
+                // Не отправляем mods_locked/group без wl_keyboard.keymap (вызывает NULL deref в Qt6/libxkbcommon)
                 emit_event_hdr(c, c->keyboard_id, 4, 28); // wl_keyboard.modifiers
                 out_push_u32(c, ++c->serial);
                 out_push_u32(c, dep);
                 out_push_u32(c, 0);
-                out_push_u32(c, lck);
-                out_push_u32(c, grp);
+                out_push_u32(c, 0);
+                out_push_u32(c, 0);
             }
         }
     }
