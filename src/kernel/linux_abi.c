@@ -115,8 +115,19 @@ static inline void linux_bkl_unlock(void) {
     __atomic_clear(&s_linux_bkl, __ATOMIC_RELEASE);
 }
 
+static volatile int s_ev_lock = 0;
+static inline void ev_spin_lock(void) {
+    while (__atomic_test_and_set(&s_ev_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+static inline void ev_spin_unlock(void) {
+    __atomic_clear(&s_ev_lock, __ATOMIC_RELEASE);
+}
+
 static int futex_wake_addr(uint64_t cr3, uint64_t uaddr, int max_wake) {
     int woken = 0;
+    ev_spin_lock();
     for (int i = 0; i < FUTEX_MAX_WAITERS && woken < max_wake; i++) {
         if (s_futex_waiters[i].used && s_futex_waiters[i].cr3 == cr3 && s_futex_waiters[i].uaddr == uaddr) {
             task_t* t = s_futex_waiters[i].task;
@@ -128,6 +139,7 @@ static int futex_wake_addr(uint64_t cr3, uint64_t uaddr, int max_wake) {
             }
         }
     }
+    ev_spin_unlock();
     if (woken < max_wake) {
         woken += smp_wake_futex_aps(cr3, uaddr, max_wake - woken);
     }
@@ -848,8 +860,13 @@ static int64_t lsys_read(task_t* me, int fd, void* buf, uint64_t count) {
             }
         }
         if (s->kind == LFD_PIPE_R && s->pipe_idx >= 0) {
+            ev_spin_lock();
             linux_pipe_t* p = &s_pipes[s->pipe_idx];
-            if (p->count == 0) return (p->writers == 0) ? 0 : -L_EAGAIN;
+            if (p->count == 0) {
+                int eof = (p->writers == 0);
+                ev_spin_unlock();
+                return eof ? 0 : -L_EAGAIN;
+            }
             uint64_t n = count < p->count ? count : p->count;
             uint8_t* dst = (uint8_t*)buf;
             for (uint64_t i = 0; i < n; i++) {
@@ -857,13 +874,17 @@ static int64_t lsys_read(task_t* me, int fd, void* buf, uint64_t count) {
                 p->rpos = (p->rpos + 1) % PIPE_BUF_SIZE;
             }
             p->count -= (uint32_t)n;
+            ev_spin_unlock();
             return (int64_t)n;
         }
         if (s->kind == LFD_EVENTFD) {
             if (count < 8) return -L_EINVAL;
-            if (s->ev_counter == 0) return -L_EAGAIN;
-            *(uint64_t*)buf = s->ev_counter;
+            ev_spin_lock();
+            if (s->ev_counter == 0) { ev_spin_unlock(); return -L_EAGAIN; }
+            uint64_t val = s->ev_counter;
             s->ev_counter = 0;
+            ev_spin_unlock();
+            *(uint64_t*)buf = val;
             return 8;
         }
         if (s->kind == LFD_TIMERFD) {
@@ -930,9 +951,10 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
             return r < 0 ? -L_EINVAL : r;
         }
         if (s->kind == LFD_PIPE_W && s->pipe_idx >= 0) {
+            ev_spin_lock();
             linux_pipe_t* p = &s_pipes[s->pipe_idx];
             uint32_t space = PIPE_BUF_SIZE - p->count;
-            if (space == 0) return -L_EAGAIN;
+            if (space == 0) { ev_spin_unlock(); return -L_EAGAIN; }
             uint64_t n = count < space ? count : space;
             const uint8_t* src = (const uint8_t*)buf;
             for (uint64_t i = 0; i < n; i++) {
@@ -940,12 +962,16 @@ static int64_t lsys_write(task_t* me, int fd, const void* buf, uint64_t count) {
                 p->wpos = (p->wpos + 1) % PIPE_BUF_SIZE;
             }
             p->count += (uint32_t)n;
+            ev_spin_unlock();
             sched_wake_poll((uint64_t)task_tgid(me));
             return (int64_t)n;
         }
         if (s->kind == LFD_EVENTFD) {
             if (count < 8) return -L_EINVAL;
-            s->ev_counter += *(const uint64_t*)buf;
+            uint64_t add = *(const uint64_t*)buf;
+            ev_spin_lock();
+            s->ev_counter += add;
+            ev_spin_unlock();
             sched_wake_poll((uint64_t)task_tgid(me));
             return 8;
         }

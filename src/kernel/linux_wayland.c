@@ -10,6 +10,7 @@
 
 #include "linux_abi.h"
 #include "sched.h"
+#include "smp.h"
 #include "ipc.h"
 #include "../libs/common/wproto.h"
 #include <stdint.h>
@@ -579,10 +580,22 @@ static void dispatch_wl_msg(task_t* me, wl_conn_t* c, uint32_t obj, uint16_t op,
     }
 }
 
+static volatile int s_wl_lock = 0;
+static inline void wl_spin_lock(void) {
+    while (__atomic_test_and_set(&s_wl_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+static inline void wl_spin_unlock(void) {
+    __atomic_clear(&s_wl_lock, __ATOMIC_RELEASE);
+}
+
 static void pump_desktop_ipc(task_t* me, wl_conn_t* c, uint32_t wait_ms) {
-    me = wl_leader(me);
+    task_t* ldr = wl_leader(me);
+    // КРИТИЧНО: никогда не усыпляем чужой task_t (лидера PID 7 на BSP) из дочернего/AP потока!
+    if (ldr != me || smp_on_ap()) wait_ms = 0;
     ipc_msg_t m;
-    while (ipc_recv(me, &m, wait_ms) > 0) {
+    while (ipc_recv(ldr, &m, wait_ms) > 0) {
         wait_ms = 0;
         if (m.len < 4) continue;
         uint32_t type = *(const uint32_t*)m.data;
@@ -776,6 +789,7 @@ int64_t wl_bridge_write(task_t* me, int handle, const uint8_t* data, uint64_t le
                         const int* shm_ids, int n_shms) {
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return -9;
     wl_conn_t* c = &s_conns[handle];
+    wl_spin_lock();
 
     for (int i = 0; i < n_shms && c->in_shm_cnt < 16; i++) {
         c->in_shms[c->in_shm_cnt++] = shm_ids[i];
@@ -801,6 +815,7 @@ int64_t wl_bridge_write(task_t* me, int handle, const uint8_t* data, uint64_t le
         for (uint32_t i = 0; i < rem; i++) c->in_buf[i] = c->in_buf[pos + i];
         c->in_len = rem;
     }
+    wl_spin_unlock();
     return (int64_t)take;
 }
 
@@ -816,17 +831,27 @@ int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, i
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return -9;
     wl_conn_t* c = &s_conns[handle];
 
+    wl_spin_lock();
     // ВСЕГДА неблокирующе вычитываем свежие WP_EV_KEY/WP_EV_MOUSE из IPC до отдачи out_buf,
     // чтобы клавиши не застревали позади wl_buffer.release!
     pump_desktop_ipc(me, c, 0);
     wl_check_frame_cb(c);
-    if (c->out_len == 0 && !nonblock) {
-        while (c->out_len == 0) {
-            pump_desktop_ipc(me, c, c->frame_cb_id ? 12 : 30);
-            wl_check_frame_cb(c);
+    while (c->out_len == 0 && !nonblock) {
+        int has_cb = (c->frame_cb_id != 0);
+        wl_spin_unlock();
+        if (smp_on_ap() || wl_leader(me) != me) {
+            sched_sleep_poll_ms(has_cb ? 4 : 8);
+        } else {
+            sched_sleep_poll_ms(has_cb ? 12 : 30);
         }
+        wl_spin_lock();
+        pump_desktop_ipc(me, c, 0);
+        wl_check_frame_cb(c);
     }
-    if (c->out_len == 0) return 0;
+    if (c->out_len == 0) {
+        wl_spin_unlock();
+        return 0;
+    }
 
     uint32_t n = c->out_len;
     if (n > max_len) n = (uint32_t)max_len;
@@ -834,24 +859,20 @@ int64_t wl_bridge_read(task_t* me, int handle, uint8_t* dst, uint64_t max_len, i
     uint32_t rem = c->out_len - n;
     for (uint32_t i = 0; i < rem; i++) c->out_buf[i] = c->out_buf[n + i];
     c->out_len = rem;
+    wl_spin_unlock();
     return (int64_t)n;
 }
 
 int wl_bridge_poll(task_t* me, int handle, int timeout_ms) {
     if (handle < 0 || handle >= WL_MAX_CONNS || !s_conns[handle].used) return 0;
     wl_conn_t* c = &s_conns[handle];
-    if (c->frame_cb_id && (uint32_t)(timer_ticks - c->frame_cb_tick) >= 16U) {
-        uint32_t cb = c->frame_cb_id;
-        c->frame_cb_id = 0;
-        emit_callback_done(c, cb, timer_ticks);
-    }
-    if (c->out_len > 0) return 1;
-    uint32_t w = (timeout_ms < 0) ? 100 : (uint32_t)timeout_ms;
-    pump_desktop_ipc(me, c, w);
-    if (c->frame_cb_id && (uint32_t)(timer_ticks - c->frame_cb_tick) >= 16U) {
-        uint32_t cb = c->frame_cb_id;
-        c->frame_cb_id = 0;
-        emit_callback_done(c, cb, timer_ticks);
-    }
-    return c->out_len > 0 ? 1 : 0;
+    wl_spin_lock();
+    wl_check_frame_cb(c);
+    if (c->out_len > 0) { wl_spin_unlock(); return 1; }
+    pump_desktop_ipc(me, c, 0);
+    wl_check_frame_cb(c);
+    int ready = (c->out_len > 0) ? 1 : 0;
+    wl_spin_unlock();
+    (void)timeout_ms;
+    return ready;
 }

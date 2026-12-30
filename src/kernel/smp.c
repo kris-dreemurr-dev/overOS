@@ -672,11 +672,11 @@ void smp_ap_linux_exit(void) {
 static void ap_hlt_until(smp_cpu_t* c, uint64_t dl_tsc) {
     uint64_t now = rdtsc();
     if (now >= dl_tsc) return;
-    if (s_lapic_ticks_per_ms > 0) {
+    if (s_lapic_ticks_per_ms >= 100) {
         uint64_t per = g_tsc_per_ms ? g_tsc_per_ms : 3000000ULL;
         uint64_t rem_ms = (dl_tsc - now) / per;
         if (rem_ms == 0) rem_ms = 1;
-        if (rem_ms > 500) rem_ms = 500;
+        if (rem_ms > 16) rem_ms = 16;
         uint64_t cnt = rem_ms * (uint64_t)s_lapic_ticks_per_ms;
         if (cnt > 0xFFFFFFFFULL) cnt = 0xFFFFFFFFULL;
         if (cnt < 100) cnt = 100;
