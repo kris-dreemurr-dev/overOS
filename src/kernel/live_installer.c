@@ -161,10 +161,13 @@ static void xp_update_status_right(const char* status_right) {
     int sw = (int)screen_width;
     int sh = (int)screen_height;
     int bar_y = sh - 24;
-    int rx = sw - 380;
-    if (rx < sw / 2) rx = sw / 2;
-    xp_fill_rect(rx - 12, bar_y, sw - (rx - 12), 24, XP_BAR_BG);
+    int area_x = sw / 3;
+    if (area_x < 240) area_x = 240;
+    xp_fill_rect(area_x, bar_y, sw - area_x, 24, XP_BAR_BG);
     if (status_right && status_right[0]) {
+        int rw = xp_utf8_chars(status_right) * 8 + 20;
+        int rx = sw - rw;
+        if (rx < area_x + 12) rx = area_x + 12;
         xp_fill_rect(rx - 8, bar_y + 2, 2, 20, XP_BLACK);
         kputs_at(rx, bar_y + 4, status_right, XP_BLACK);
     }
@@ -257,29 +260,39 @@ static uint64_t    s_cp_base = 0;
 static uint64_t    s_cp_total = 1;
 static const char* s_cp_name = "";
 static uint32_t    s_cp_flen = 0;
+static uint32_t    s_cp_file_idx = 0;
+static uint32_t    s_cp_file_total = 0;
 
 static void li_copy_file_progress(uint32_t done_bytes) {
     uint64_t cur = s_cp_base + done_bytes;
     uint32_t pct = (uint32_t)((cur * 100ULL) / s_cp_total);
-    char st[80];
+    char st[128];
+    char nb[16];
     st[0] = '\0';
+    if (s_cp_file_total > 0) {
+        xp_cat(st, sizeof(st), "(");
+        xp_u32_str(s_cp_file_idx, nb);
+        xp_cat(st, sizeof(st), nb);
+        xp_cat(st, sizeof(st), "/");
+        xp_u32_str(s_cp_file_total, nb);
+        xp_cat(st, sizeof(st), nb);
+        xp_cat(st, sizeof(st), ") | ");
+    }
     xp_cat(st, sizeof(st), "Копирование: ");
     xp_cat(st, sizeof(st), s_cp_name);
     if (s_cp_flen >= 1024 * 1024) {
-        char nb[16];
         xp_cat(st, sizeof(st), " (");
         xp_u32_str(done_bytes / (1024 * 1024), nb);
         xp_cat(st, sizeof(st), nb);
         xp_cat(st, sizeof(st), "/");
         xp_u32_str((s_cp_flen + 1048575U) / (1024 * 1024), nb);
         xp_cat(st, sizeof(st), nb);
-        xp_cat(st, sizeof(st), " МБ)");
+        xp_cat(st, sizeof(st), " MB)");
     } else if (s_cp_flen > 0) {
-        char nb[16];
         xp_cat(st, sizeof(st), " (");
         xp_u32_str((s_cp_flen + 1023U) / 1024U, nb);
         xp_cat(st, sizeof(st), nb);
-        xp_cat(st, sizeof(st), " КБ)");
+        xp_cat(st, sizeof(st), " KB)");
     }
     xp_draw_progress(0, 0, 0, pct, st, 0);
 }
@@ -586,19 +599,25 @@ int live_installer_check_and_run(void) {
         const ovr_hdr_t* hdr = (const ovr_hdr_t*)ram_buf;
         if (hdr->magic[0] == 'O' && hdr->magic[1] == 'V' && hdr->magic[2] == 'R' && hdr->magic[3] == '1') {
             uint32_t total = hdr->entry_count;
-            // Предподсчёт общего объёма выбранных файлов в байтах
+            // Предподсчёт общего объёма и количества выбранных файлов
             uint64_t total_bytes = 0;
+            uint32_t total_files = 0;
             uint32_t scan_pos = sizeof(ovr_hdr_t);
             for (uint32_t i = 0; i < total && scan_pos + sizeof(ovr_rec_t) <= bundle_sz; i++) {
                 const ovr_rec_t* rec = (const ovr_rec_t*)(ram_buf + scan_pos);
                 scan_pos += sizeof(ovr_rec_t);
                 if (scan_pos + rec->path_len + rec->data_len > bundle_sz) break;
-                if ((rec->pkg_mask & pkgs) && !rec->is_dir) total_bytes += rec->data_len;
+                if ((rec->pkg_mask & pkgs) && !rec->is_dir) {
+                    total_bytes += rec->data_len;
+                    total_files++;
+                }
                 scan_pos += rec->path_len + rec->data_len;
             }
             if (total_bytes == 0) total_bytes = 1;
-            s_cp_total = total_bytes;
-            s_cp_base  = 0;
+            s_cp_total      = total_bytes;
+            s_cp_base       = 0;
+            s_cp_file_idx   = 0;
+            s_cp_file_total = total_files;
 
             uint32_t pos = sizeof(ovr_hdr_t);
             xp_draw_progress("Пожалуйста, подождите, пока программа установки копирует файлы",
@@ -622,6 +641,7 @@ int live_installer_check_and_run(void) {
 
                 const char* base = path;
                 for (const char* q = path; *q; q++) if (*q == '/') base = q + 1;
+                if (!rec->is_dir) s_cp_file_idx++;
                 s_cp_name = base;
                 s_cp_flen = rec->is_dir ? 0 : rec->data_len;
 

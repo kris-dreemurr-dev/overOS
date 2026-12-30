@@ -583,17 +583,28 @@ static int e2_dir_add_entry(ext2_vol_t* v, uint32_t dir_ino, const char* name, u
 }
 
 static uint32_t e2_split_parent(const ext2_vol_t* v, const char* abs_path, char* leaf, int lmax) {
+    char norm[512];
+    int n = 0;
+    if (abs_path) {
+        for (const char* p = abs_path; *p && n < 511; p++) {
+            if (*p == '/' && n > 0 && norm[n - 1] == '/') continue;
+            norm[n++] = *p;
+        }
+    }
+    while (n > 1 && norm[n - 1] == '/') n--;
+    norm[n] = '\0';
+
     const char* last = 0;
-    for (const char* p = abs_path; *p; p++) if (*p == '/') last = p;
+    for (const char* p = norm; *p; p++) if (*p == '/') last = p;
     char dir[512];
     int dn = 0;
-    if (last && last > abs_path) {
-        for (const char* p = abs_path; p < last && dn < 511; p++) dir[dn++] = *p;
+    if (last && last > norm) {
+        for (const char* p = norm; p < last && dn < 511; p++) dir[dn++] = *p;
         dir[dn] = '\0';
     } else {
         dir[0] = '/'; dir[1] = '\0';
     }
-    const char* lp = last ? last + 1 : abs_path;
+    const char* lp = last ? last + 1 : norm;
     int ln = 0;
     while (lp[ln] && ln < lmax - 1) { leaf[ln] = lp[ln]; ln++; }
     leaf[ln] = '\0';

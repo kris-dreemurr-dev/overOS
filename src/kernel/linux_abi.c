@@ -149,6 +149,7 @@ static int futex_wait_addr(task_t* me, uint64_t uaddr, uint32_t expected, int ti
 #define L_EAGAIN       11
 #define L_ENOMEM       12
 #define L_EFAULT       14
+#define L_EEXIST       17
 #define L_EINVAL       22
 #define L_EMFILE       24
 #define L_ENOSYS       38
@@ -935,10 +936,37 @@ static int64_t lsys_open_path(task_t* me, const char* path, uint32_t flags) {
         hda_ensure_init();
         return s->fd;
     }
+    // Нормализуем путь (убираем // и завершающий /)
+    char clean[512];
+    int cn = 0;
+    for (const char* p = path; p && *p && cn < 511; p++) {
+        if (*p == '/' && cn > 0 && clean[cn - 1] == '/') continue;
+        clean[cn++] = *p;
+    }
+    while (cn > 1 && clean[cn - 1] == '/') cn--;
+    clean[cn] = '\0';
+    path = clean;
+
+    // O_CREAT | O_EXCL: если файл уже существует — вернуть -EEXIST (нужно для Qt QSaveFile/QTemporaryFile)
+    if ((flags & 0x40) && (flags & 0x80)) {
+        fs_lock();
+        int exists = fs_file_exists(path) || fs_dir_exists(path);
+        fs_unlock();
+        if (exists) return -L_EEXIST;
+    }
+    // O_TRUNC (0x200) на существующем файле
+    if ((flags & 0x200) && ((flags & 3) == 1 || (flags & 3) == 2)) {
+        fs_lock();
+        if (fs_file_exists(path)) fs_write_file(path, "", 0);
+        fs_unlock();
+    }
     // Преобразуем Linux-флаги в флаги VFS
     uint32_t vflags = flags & 3;
     if (flags & 0x40) vflags |= O_CREAT;
     int fd = vfs_sys_open(path, vflags);
+    if (fd >= 0 && (flags & 0x400)) { // O_APPEND
+        vfs_sys_lseek(fd, 0, 2); // SEEK_END
+    }
     return fd < 0 ? -L_ENOENT : fd;
 }
 
@@ -2469,11 +2497,24 @@ static int64_t linux_syscall_dispatch_inner(linux_regs_t* r) {
         case 83:   // mkdir(path, mode)
         case 258: { // mkdirat(dirfd, path, mode)
             const char* p = (nr == 83) ? (const char*)a1 : (const char*)a2;
-            if (!p || !vmm_user_range_ok((uint64_t)p, 1)) return -L_EFAULT;
+            if (!p || !vmm_user_str_ok((uint64_t)p, 256)) return -L_EFAULT;
+            char clean[512];
+            int cn = 0;
+            for (const char* q = p; *q && cn < 511; q++) {
+                if (*q == '/' && cn > 0 && clean[cn - 1] == '/') continue;
+                clean[cn++] = *q;
+            }
+            while (cn > 1 && clean[cn - 1] == '/') cn--;
+            clean[cn] = '\0';
+            if (cn == 0) return -L_ENOENT;
             fs_lock();
-            int ok = fs_make_folder(p);
+            if (fs_dir_exists(clean) || fs_file_exists(clean)) {
+                fs_unlock();
+                return -L_EEXIST;
+            }
+            int ok = fs_make_folder(clean);
             fs_unlock();
-            return ok ? 0 : -L_EINVAL;
+            return ok ? 0 : -L_ENOENT;
         }
 
         case 84:   // rmdir

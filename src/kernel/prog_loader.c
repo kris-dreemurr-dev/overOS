@@ -551,12 +551,13 @@ task_t* prog_spawn(const char* filename, const char* arg, int uid, int gid, int 
     fs_unlock();
     __asm__ volatile("pushq %0; popfq" :: "r"(cp_flags) : "memory", "cc");
 
-    // Безопасно создаём домашний каталог пользователя (уже ПОСЛЕ fs_unlock и с IF=1!)
+    // Безопасно создаём домашний каталог пользователя и /tmp (уже ПОСЛЕ fs_unlock и с IF=1!)
     if (elf_home_dir[0]) {
         extern int fs_dir_exists(const char* path);
         extern int fs_make_folder(const char* path);
         fs_lock();
         if (!fs_dir_exists(elf_home_dir)) fs_make_folder(elf_home_dir);
+        if (!fs_dir_exists("/tmp")) fs_make_folder("/tmp");
         fs_unlock();
     }
 
